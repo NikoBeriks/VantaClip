@@ -206,7 +206,7 @@ def render_clip(
         cx = face_info["cx_norm"] if face_info["found"] else 0.5
         base_vf = (
             f"scale=-2:{target_h},"
-            f"crop={target_w}:{target_h}:clamp(iw*{cx:.3f}-{target_w}/2\\,0\\,iw-{target_w}):0"
+            f"crop={target_w}:{target_h}:clip(iw*{cx:.3f}-{target_w}/2\\,0\\,iw-{target_w}):0"
         )
     else:
         # 9:16 vertical layouts
@@ -217,34 +217,34 @@ def render_clip(
             cy = face_info["cy_norm"]
             base_vf = (
                 f"split=2[cam][game];"
-                f"[cam]crop=iw*0.32:ih*0.32:clamp(iw*{cx:.3f}-iw*0.16\\,0\\,iw*0.68):clamp(ih*{cy:.3f}-ih*0.16\\,0\\,ih*0.68),"
+                f"[cam]crop=iw*0.32:ih*0.32:clip(iw*{cx:.3f}-iw*0.16\\,0\\,iw*0.68):clip(ih*{cy:.3f}-ih*0.16\\,0\\,ih*0.68),"
                 f"scale={target_w}:{top_h}:force_original_aspect_ratio=increase,crop={target_w}:{top_h}[top];"
-                f"[game]scale=-2:{bot_h}:force_original_aspect_ratio=increase,crop={target_w}:{bot_h}:(iw-{target_w})/2:0[bot];"
+                f"[game]scale=-2:{bot_h},crop={target_w}:{bot_h}:(iw-{target_w})/2:0[bot];"
                 f"[top][bot]vstack=inputs=2"
             )
         elif layout == "blur":
             base_vf = (
                 f"split=2[bg][fg];"
-                f"[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},boxblur=24:6[bgb];"
-                f"[fg]scale={target_w}:-2:force_original_aspect_ratio=decrease[fgs];"
+                f"[bg]scale=-2:{target_h},crop={target_w}:{target_h},boxblur=24:6[bgb];"
+                f"[fg]scale={target_w}:-2[fgs];"
                 f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2"
             )
         else:
             # face_track / full smart crop
             cx = face_info["cx_norm"] if face_info["found"] else 0.5
             base_vf = (
-                f"scale=-2:{target_h}:force_original_aspect_ratio=increase,"
-                f"crop={target_w}:{target_h}:clamp(iw*{cx:.3f}-{target_w}/2\\,0\\,iw-{target_w}):0"
+                f"scale=-2:{target_h},"
+                f"crop={target_w}:{target_h}:clip(iw*{cx:.3f}-{target_w}/2\\,0\\,iw-{target_w}):0"
             )
 
     # Subtle dynamic punch-in zoom on peak energy (non-destructive scale+crop)
     if add_zoom and aspect != "16:9":
         pass  # Keep filtergraph rock-solid & fast for NVENC
 
-    # Add ASS subtitles + explicit bt709 color preservation
-    post_filters = ["format=yuv420p", "colorspace=all=bt709:iall=bt709:fast=1"]
+    # Add ASS subtitles (using relative filename in work_dir cwd) + explicit bt709 color preservation
+    post_filters = ["format=yuv420p", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709"]
     if add_subtitles and ass_path.exists():
-        post_filters.insert(0, f"ass='{_escape_ass_path(ass_path)}'")
+        post_filters.insert(0, f"ass={ass_path.name}")
 
     vf_full = f"{base_vf},{','.join(post_filters)}"
 
@@ -298,7 +298,9 @@ def render_clip(
         ]
     )
 
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+    proc = subprocess.run(cmd, cwd=str(work_dir), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, creationflags=NO_WINDOW)
+    if proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg render failed ({proc.returncode}): {proc.stderr[-600:]}")
 
     return {
         "export_path": str(out_mp4),

@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 from pathlib import Path
 from typing import Any
 
 import cv2
+
+
+def _ascii_safe_path(path: str) -> str:
+    """Convert Windows paths with non-ASCII chars (e.g. Cyrillic username) to 8.3 short path for OpenCV C++."""
+    if os.name != "nt":
+        return path
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        res = ctypes.windll.kernel32.GetShortPathNameW(path, buf, 1024)
+        if res > 0:
+            return buf.value
+    except Exception:
+        pass
+    return path
 
 
 def detect_face_track(
@@ -15,10 +31,12 @@ def detect_face_track(
     sample_fps: float = 2.0,
 ) -> dict[str, Any]:
     """Sample frames in [start_sec, end_sec] and compute smoothed face center and facecam region."""
-    cascade_path = str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
+    cascade_path = _ascii_safe_path(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
     detector = cv2.CascadeClassifier(cascade_path)
+    if detector.empty():
+        return {"found": False, "cx_norm": 0.5, "cy_norm": 0.5, "corner": None, "points": []}
 
-    cap = cv2.VideoCapture(str(video_path))
+    cap = cv2.VideoCapture(_ascii_safe_path(str(video_path)))
     if not cap.isOpened():
         return {"found": False, "cx_norm": 0.5, "cy_norm": 0.5, "corner": None, "points": []}
 

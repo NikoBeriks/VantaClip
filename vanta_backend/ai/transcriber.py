@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from ..core.hardware import SequentialGPUSession, pick_whisper_config
+from ..core.hardware import SequentialGPUSession, pick_whisper_config, register_cuda_dlls
 
 CHUNK_SECONDS = 600.0  # 10-minute chunks to bound RAM & enable resume
 ProgressCb = Callable[[float, str], None]
@@ -71,6 +71,7 @@ def transcribe_audio_chunked(
     missing = [i for i in range(num_chunks) if not (chunks_dir / f"chunk_{i:04d}.json").exists()]
 
     if missing:
+        register_cuda_dlls()
         with SequentialGPUSession("faster-whisper"):
             from faster_whisper import WhisperModel
 
@@ -97,19 +98,37 @@ def transcribe_audio_chunked(
                     if progress_cb:
                         progress_cb(0.1 + 0.85 * (idx / num_chunks), f"Transcribing chunk {idx + 1}/{num_chunks}...")
 
-                    segs_iter, info = model.transcribe(
-                        audio_arr,
-                        language=language if language and language != "auto" else None,
-                        word_timestamps=True,
-                        vad_filter=True,
-                        vad_parameters={"min_silence_duration_ms": 400},
-                        beam_size=5,
-                    )
+                    try:
+                        segs_iter, info = model.transcribe(
+                            audio_arr,
+                            language=language if language and language != "auto" else None,
+                            word_timestamps=True,
+                            vad_filter=True,
+                            vad_parameters={"min_silence_duration_ms": 400},
+                            beam_size=5,
+                        )
+                        raw_segs = list(segs_iter)
+                    except Exception:
+                        # Runtime CUDA DLL error (e.g. cublas) -> fall back to CPU int8
+                        del model
+                        gc.collect()
+                        model_name, device, compute_type = ("small", "cpu", "int8")
+                        model = WhisperModel(model_name, device=device, compute_type=compute_type)
+                        segs_iter, info = model.transcribe(
+                            audio_arr,
+                            language=language if language and language != "auto" else None,
+                            word_timestamps=True,
+                            vad_filter=True,
+                            vad_parameters={"min_silence_duration_ms": 400},
+                            beam_size=5,
+                        )
+                        raw_segs = list(segs_iter)
+
                     if getattr(info, "language", None):
                         detected_lang = info.language
 
                     chunk_segs: list[dict[str, Any]] = []
-                    for s in segs_iter:
+                    for s in raw_segs:
                         words = [
                             {
                                 "word": w.word,

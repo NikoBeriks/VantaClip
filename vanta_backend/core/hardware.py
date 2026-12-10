@@ -6,12 +6,32 @@ Optimized for Windows 11 x64, NVIDIA GTX 1660 SUPER (6 GB VRAM), and 16 GB RAM.
 from __future__ import annotations
 
 import gc
+import os
+import site
 import subprocess
 import threading
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import psutil
+
+
+def register_cuda_dlls() -> None:
+    """Register pip-installed NVIDIA CUDA/cuBLAS/cuDNN DLL directories on Windows."""
+    if os.name != "nt":
+        return
+    roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+    for root in roots:
+        nvidia_dir = Path(root) / "nvidia"
+        if nvidia_dir.is_dir():
+            for bin_dir in nvidia_dir.glob("*/bin"):
+                if bin_dir.is_dir():
+                    try:
+                        os.add_dll_directory(str(bin_dir))
+                    except Exception:
+                        pass
+                    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
 
 
 @dataclass
