@@ -1,0 +1,261 @@
+"""Persistent SQLite job queue, project store, and crash-recovery checkpoints."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..config import DB_PATH, ensure_dirs
+
+_DB_LOCK = threading.Lock()
+
+
+def _connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    ensure_dirs()
+    conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+class JobStore:
+    """Thread-safe SQLite store for jobs, projects, clips, and stream monitors."""
+
+    def __init__(self, db_path: Path = DB_PATH):
+        self.db_path = db_path
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source_url TEXT,
+                    platform TEXT,
+                    video_path TEXT,
+                    audio_path TEXT,
+                    chat_path TEXT,
+                    duration REAL DEFAULT 0,
+                    game_hint TEXT DEFAULT 'auto',
+                    transcript_path TEXT,
+                    moments_json TEXT DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    progress REAL DEFAULT 0.0,
+                    message TEXT DEFAULT '',
+                    checkpoint_json TEXT DEFAULT '{}',
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS clips (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    start_time REAL NOT NULL,
+                    end_time REAL NOT NULL,
+                    score REAL DEFAULT 0.0,
+                    reasons_json TEXT DEFAULT '[]',
+                    aspect TEXT DEFAULT '9:16',
+                    layout TEXT DEFAULT 'split',
+                    timeline_json TEXT DEFAULT '{}',
+                    export_path TEXT,
+                    thumbnail_path TEXT,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS monitors (
+                    id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    enabled INTEGER DEFAULT 1,
+                    auto_process INTEGER DEFAULT 1,
+                    last_stream_id TEXT,
+                    last_checked REAL DEFAULT 0,
+                    status TEXT DEFAULT 'idle'
+                );
+                """
+            )
+
+    def create_project(self, title: str, source_url: str = "", platform: str = "local", game_hint: str = "auto") -> dict[str, Any]:
+        pid = uuid.uuid4().hex[:12]
+        now = time.time()
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO projects (id, title, source_url, platform, game_hint, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (pid, title, source_url, platform, game_hint, now, now),
+            )
+        return self.get_project(pid)  # type: ignore[return-value]
+
+    def update_project(self, project_id: str, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_project(project_id)
+        fields["updated_at"] = time.time()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [project_id]
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(f"UPDATE projects SET {cols} WHERE id = ?", vals)
+        return self.get_project(project_id)
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["moments"] = json.loads(d.pop("moments_json", "[]") or "[]")
+            return d
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["moments"] = json.loads(d.pop("moments_json", "[]") or "[]")
+                out.append(d)
+            return out
+
+    def create_job(self, kind: str, source: str, project_id: str | None = None, checkpoint: dict | None = None) -> dict[str, Any]:
+        jid = uuid.uuid4().hex[:12]
+        now = time.time()
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO jobs (id, project_id, kind, source, status, stage, progress, checkpoint_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'queued', 'init', 0.0, ?, ?, ?)""",
+                (jid, project_id, kind, source, json.dumps(checkpoint or {}), now, now),
+            )
+        return self.get_job(jid)  # type: ignore[return-value]
+
+    def update_job(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
+        if "checkpoint" in fields:
+            fields["checkpoint_json"] = json.dumps(fields.pop("checkpoint"))
+        fields["updated_at"] = time.time()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [job_id]
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+        return self.get_job(job_id)
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["checkpoint"] = json.loads(d.pop("checkpoint_json", "{}") or "{}")
+            return d
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["checkpoint"] = json.loads(d.pop("checkpoint_json", "{}") or "{}")
+                out.append(d)
+            return out
+
+    def list_recoverable_jobs(self) -> list[dict[str, Any]]:
+        """Find jobs that were running or queued when the app previously exited/crashed."""
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status IN ('running', 'queued', 'interrupted') ORDER BY created_at ASC"
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["checkpoint"] = json.loads(d.pop("checkpoint_json", "{}") or "{}")
+                out.append(d)
+            return out
+
+    def mark_interrupted_on_startup(self) -> list[dict[str, Any]]:
+        """Mark stale 'running' jobs from a crashed session as 'interrupted' so they can resume."""
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute("UPDATE jobs SET status = 'interrupted', updated_at = ? WHERE status = 'running'", (time.time(),))
+        return self.list_recoverable_jobs()
+
+    def save_clip(self, project_id: str, title: str, start_time: float, end_time: float, score: float = 0.0,
+                  reasons: list[str] | None = None, aspect: str = "9:16", layout: str = "split",
+                  description: str = "", timeline: dict | None = None, export_path: str | None = None,
+                  thumbnail_path: str | None = None, clip_id: str | None = None) -> dict[str, Any]:
+        cid = clip_id or uuid.uuid4().hex[:12]
+        now = time.time()
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO clips
+                   (id, project_id, title, description, start_time, end_time, score, reasons_json,
+                    aspect, layout, timeline_json, export_path, thumbnail_path, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    cid, project_id, title, description, start_time, end_time, score,
+                    json.dumps(reasons or [], ensure_ascii=False), aspect, layout,
+                    json.dumps(timeline or {}, ensure_ascii=False), export_path, thumbnail_path, now,
+                ),
+            )
+        return self.get_clip(cid)  # type: ignore[return-value]
+
+    def get_clip(self, clip_id: str) -> dict[str, Any] | None:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM clips WHERE id = ?", (clip_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["reasons"] = json.loads(d.pop("reasons_json", "[]") or "[]")
+            d["timeline"] = json.loads(d.pop("timeline_json", "{}") or "{}")
+            return d
+
+    def list_clips(self, project_id: str) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM clips WHERE project_id = ? ORDER BY score DESC", (project_id,)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["reasons"] = json.loads(d.pop("reasons_json", "[]") or "[]")
+                d["timeline"] = json.loads(d.pop("timeline_json", "{}") or "{}")
+                out.append(d)
+            return out
+
+    def add_monitor(self, platform: str, channel: str, auto_process: bool = True) -> dict[str, Any]:
+        mid = uuid.uuid4().hex[:10]
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO monitors (id, platform, channel, enabled, auto_process) VALUES (?, ?, ?, 1, ?)",
+                (mid, platform, channel.strip(), 1 if auto_process else 0),
+            )
+        return {"id": mid, "platform": platform, "channel": channel.strip(), "enabled": 1, "auto_process": int(auto_process)}
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM monitors ORDER BY channel ASC").fetchall()]
+
+    def update_monitor(self, monitor_id: str, **fields: Any) -> None:
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [monitor_id]
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(f"UPDATE monitors SET {cols} WHERE id = ?", vals)
+
+    def delete_monitor(self, monitor_id: str) -> None:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute("DELETE FROM monitors WHERE id = ?", (monitor_id,))

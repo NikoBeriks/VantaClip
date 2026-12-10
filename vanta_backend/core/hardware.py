@@ -1,0 +1,169 @@
+"""Hardware detection, VRAM/RAM budgeting, and sequential model execution lock.
+
+Optimized for Windows 11 x64, NVIDIA GTX 1660 SUPER (6 GB VRAM), and 16 GB RAM.
+"""
+
+from __future__ import annotations
+
+import gc
+import subprocess
+import threading
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import psutil
+
+
+@dataclass
+class GPUStatus:
+    available: bool
+    name: str
+    vram_total_mb: int
+    vram_free_mb: int
+    driver_version: str
+    cuda_devices: int
+    nvenc_h264: bool
+    nvenc_hevc: bool
+
+
+@dataclass
+class SystemStatus:
+    os: str
+    cpu_cores_physical: int
+    cpu_cores_logical: int
+    ram_total_gb: float
+    ram_available_gb: float
+    ram_used_percent: float
+    gpu: GPUStatus
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# Global lock ensuring heavy GPU models (Whisper CUDA, Vision, local LLM) run sequentially
+# so 6 GB VRAM is never oversubscribed.
+_GPU_MODEL_LOCK = threading.Lock()
+
+
+class SequentialGPUSession:
+    """Context manager to serialize heavy GPU/VRAM workloads and reclaim memory on exit."""
+
+    def __init__(self, task_name: str):
+        self.task_name = task_name
+
+    def __enter__(self) -> SequentialGPUSession:
+        _GPU_MODEL_LOCK.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            gc.collect()
+            try:
+                import torch  # type: ignore
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except ImportError:
+                pass
+        finally:
+            _GPU_MODEL_LOCK.release()
+
+
+def _query_nvidia_smi() -> tuple[str, int, int, str] | None:
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.free,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        if not out:
+            return None
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        return parts[0], int(parts[1]), int(parts[2]), parts[3]
+    except Exception:
+        return None
+
+
+def _check_nvenc_encoders() -> tuple[bool, bool]:
+    try:
+        out = subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return ("h264_nvenc" in out, "hevc_nvenc" in out)
+    except Exception:
+        return (False, False)
+
+
+def get_system_status() -> SystemStatus:
+    """Return live CPU, RAM, CUDA, and NVENC hardware telemetry."""
+    vm = psutil.virtual_memory()
+    smi = _query_nvidia_smi()
+    cuda_count = 0
+    try:
+        import ctranslate2
+
+        cuda_count = ctranslate2.get_cuda_device_count()
+    except Exception:
+        cuda_count = 0
+
+    nvenc_h264, nvenc_hevc = _check_nvenc_encoders()
+    if smi:
+        gpu = GPUStatus(
+            available=True,
+            name=smi[0],
+            vram_total_mb=smi[1],
+            vram_free_mb=smi[2],
+            driver_version=smi[3],
+            cuda_devices=cuda_count,
+            nvenc_h264=nvenc_h264,
+            nvenc_hevc=nvenc_hevc,
+        )
+    else:
+        gpu = GPUStatus(
+            available=False,
+            name="CPU Fallback",
+            vram_total_mb=0,
+            vram_free_mb=0,
+            driver_version="",
+            cuda_devices=0,
+            nvenc_h264=False,
+            nvenc_hevc=False,
+        )
+
+    import platform
+
+    return SystemStatus(
+        os=f"{platform.system()} {platform.release()}",
+        cpu_cores_physical=psutil.cpu_count(logical=False) or 1,
+        cpu_cores_logical=psutil.cpu_count(logical=True) or 1,
+        ram_total_gb=round(vm.total / (1024**3), 2),
+        ram_available_gb=round(vm.available / (1024**3), 2),
+        ram_used_percent=vm.percent,
+        gpu=gpu,
+    )
+
+
+def pick_whisper_config(preferred_model: str = "medium", use_cuda: bool = True) -> tuple[str, str, str]:
+    """Select optimal (model_name, device, compute_type) for GTX 1660 SUPER 6 GB VRAM."""
+    status = get_system_status()
+    if use_cuda and status.gpu.available and status.gpu.cuda_devices > 0:
+        vram_free = status.gpu.vram_free_mb
+        # Sequential loading: medium (~1.5 GB in int8_float16) or large-v3-turbo (~1.8 GB in int8_float16)
+        if preferred_model == "auto":
+            model = "large-v3-turbo" if vram_free >= 2800 else "medium"
+        else:
+            model = preferred_model
+        return (model, "cuda", "int8_float16")
+    # CPU fallback
+    model = "small" if preferred_model in ("auto", "large-v3-turbo") else preferred_model
+    return (model, "cpu", "int8")
