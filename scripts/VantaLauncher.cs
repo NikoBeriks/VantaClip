@@ -1,0 +1,256 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace VantaClipsLauncher
+{
+    static class Program
+    {
+        static string FindPythonPair(string appDir, out string pythonConsoleExe)
+        {
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string[] dirs = new string[]
+            {
+                Path.Combine(appDir, "python"),
+                Path.Combine(appDir, ".venv", "Scripts"),
+                Path.Combine(localApp, @"Programs\Python\Python314"),
+                Path.Combine(localApp, @"Programs\Python\Python313"),
+                Path.Combine(localApp, @"Programs\Python\Python312"),
+                Path.Combine(localApp, @"Programs\Python\Python311"),
+            };
+            foreach (var d in dirs)
+            {
+                string pw = Path.Combine(d, "pythonw.exe");
+                string py = Path.Combine(d, "python.exe");
+                if (File.Exists(pw) && File.Exists(py)) { pythonConsoleExe = py; return pw; }
+                if (File.Exists(py)) { pythonConsoleExe = py; return py; }
+            }
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var rawDir in pathEnv.Split(';'))
+            {
+                try
+                {
+                    string dir = (rawDir ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(dir) || dir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    string pw = Path.Combine(dir, "pythonw.exe");
+                    string py = Path.Combine(dir, "python.exe");
+                    if (File.Exists(pw) && File.Exists(py)) { pythonConsoleExe = py; return pw; }
+                    if (File.Exists(py)) { pythonConsoleExe = py; return py; }
+                }
+                catch { }
+            }
+            pythonConsoleExe = null;
+            return null;
+        }
+
+        static bool CheckDependencies(string pyConsole)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = pyConsole,
+                    Arguments = "-c \"import fastapi, uvicorn, httpx, PIL\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    p.WaitForExit(15000);
+                    return p.HasExited && p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        static bool InstallDependencies(string pyConsole, string reqPath, string logPath)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(logPath));
+                var psi = new ProcessStartInfo
+                {
+                    FileName = pyConsole,
+                    Arguments = "-m pip install --disable-pip-version-check -r \"" + reqPath + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    string stderr = p.StandardError.ReadToEnd();
+                    p.WaitForExit();
+                    File.WriteAllText(logPath, stdout + "\r\n" + stderr);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            string appDir = AppDomain.CurrentDomain.BaseDirectory;
+            string vantaPy = Path.Combine(appDir, "vanta.py");
+            if (!File.Exists(vantaPy))
+            {
+                MessageBox.Show("Не найден файл vanta.py рядом с VANTA-Clips.exe.", "VANTA Clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+
+            // Determine data dir: portable if portable.flag or local vanta_data exists, else %LOCALAPPDATA%\VANTA Clips\data
+            string dataDir = Environment.GetEnvironmentVariable("VANTA_DATA_DIR");
+            if (string.IsNullOrWhiteSpace(dataDir))
+            {
+                if (File.Exists(Path.Combine(appDir, "portable.flag")) || Directory.Exists(Path.Combine(appDir, "vanta_data")))
+                {
+                    dataDir = Path.Combine(appDir, "vanta_data");
+                }
+                else
+                {
+                    dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips", "data");
+                }
+            }
+            Directory.CreateDirectory(dataDir);
+
+            string pyConsole;
+            string pyExe = FindPythonPair(appDir, out pyConsole);
+            if (string.IsNullOrEmpty(pyExe) || string.IsNullOrEmpty(pyConsole))
+            {
+                MessageBox.Show(
+                    "Не найден Python 3.11+ на этом ПК.\nУстановите Python с python.org (с галочкой Add Python to PATH) и повторите запуск VANTA Clips.",
+                    "VANTA Clips",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return 1;
+            }
+
+            string extraArgs = string.Join(" ", args);
+            bool headless = extraArgs.IndexOf("--headless", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            Form splash = null;
+            Label lblSub = null;
+            if (!headless)
+            {
+                splash = new Form
+                {
+                    FormBorderStyle = FormBorderStyle.None,
+                    StartPosition = FormStartPosition.CenterScreen,
+                    Size = new Size(440, 175),
+                    BackColor = Color.FromArgb(10, 12, 18),
+                    TopMost = true
+                };
+                var lblTitle = new Label
+                {
+                    Text = "VANTA CLIPS",
+                    ForeColor = Color.FromArgb(238, 242, 249),
+                    Font = new Font("Segoe UI", 18, FontStyle.Bold),
+                    AutoSize = false,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Dock = DockStyle.Top,
+                    Height = 76
+                };
+                lblSub = new Label
+                {
+                    Text = "1.0 Personal · Запуск Obsidian AI Studio...",
+                    ForeColor = Color.FromArgb(148, 163, 184),
+                    Font = new Font("Segoe UI", 10),
+                    AutoSize = false,
+                    TextAlign = ContentAlignment.TopCenter,
+                    Dock = DockStyle.Fill
+                };
+                splash.Controls.Add(lblSub);
+                splash.Controls.Add(lblTitle);
+                splash.Show();
+                Application.DoEvents();
+            }
+
+            // Auto-install Python dependencies on first run if missing
+            string reqPath = Path.Combine(appDir, "requirements.txt");
+            if (File.Exists(reqPath) && !CheckDependencies(pyConsole))
+            {
+                if (lblSub != null)
+                {
+                    lblSub.Text = "Первый запуск · Автоустановка зависимостей...";
+                    Application.DoEvents();
+                }
+                string depLog = Path.Combine(dataDir, "logs", "setup_deps.log");
+                if (!InstallDependencies(pyConsole, reqPath, depLog))
+                {
+                    if (splash != null) { splash.Close(); splash.Dispose(); }
+                    MessageBox.Show(
+                        "Не удалось автоматически установить зависимости Python.\nПодробности в логе: " + depLog,
+                        "VANTA Clips",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return 1;
+                }
+                if (lblSub != null)
+                {
+                    lblSub.Text = "Зависимости установлены · Запуск студии...";
+                    Application.DoEvents();
+                }
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = headless ? pyConsole : pyExe,
+                    Arguments = "\"" + vantaPy + "\"" + (string.IsNullOrWhiteSpace(extraArgs) ? "" : " " + extraArgs),
+                    WorkingDirectory = appDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.EnvironmentVariables["VANTA_DATA_DIR"] = dataDir;
+                psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+
+                var proc = Process.Start(psi);
+                if (splash != null)
+                {
+                    for (int tick = 0; tick < 25; tick++)
+                    {
+                        Thread.Sleep(120);
+                        Application.DoEvents();
+                        if (proc != null && proc.HasExited)
+                        {
+                            splash.Close();
+                            splash.Dispose();
+                            string logFile = Path.Combine(dataDir, "logs", "desktop_runtime.log");
+                            string errTail = File.Exists(logFile) ? File.ReadAllText(logFile) : "Нет журнала запуска.";
+                            if (errTail.Length > 700) errTail = errTail.Substring(errTail.Length - 700);
+                            MessageBox.Show("VANTA Clips завершился при запуске:\n\n" + errTail, "VANTA Clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return proc.ExitCode != 0 ? proc.ExitCode : 1;
+                        }
+                    }
+                    splash.Close();
+                    splash.Dispose();
+                }
+                if (headless && proc != null)
+                {
+                    proc.WaitForExit();
+                    return proc.ExitCode;
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                if (splash != null) { splash.Close(); splash.Dispose(); }
+                MessageBox.Show("Ошибка запуска VANTA Clips:\n" + ex.Message, "VANTA Clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+    }
+}

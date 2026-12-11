@@ -1,65 +1,130 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { AgentMessage } from '../types'
 
 interface Props {
   projectId: string | null
 }
 
-export function AiAgentPanel({ projectId }: Props) {
-  const [goal, setGoal] = useState('Найди самый смешной или напряжённый момент, смонтируй в 9:16 и проверь качество.')
-  const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<any>(null)
+const QUICK_PROMPTS = [
+  'Найди самые смешные моменты этого стрима',
+  'Найди момент, где я испугалась крипера',
+  'Найди смешные разговоры с тиммейтами',
+  'Сделай этот клип динамичнее',
+  'Добавь мой ник Twitch',
+  'Сделай субтитры крупнее',
+  'Убери начало клипа',
+  'Добавь смешное приближение',
+  'Убери лишние звуковые эффекты',
+  'Сделай другой вариант монтажа',
+]
 
-  const run = async () => {
-    if (!goal.trim()) return
-    setBusy(true)
+export function AiAgentPanel({ projectId }: Props) {
+  const [goal, setGoal] = useState('')
+  const [messages, setMessages] = useState<AgentMessage[]>([])
+  const [busy, setBusy] = useState(false)
+
+  const loadHistory = async () => {
     try {
-      const res = await api.runAgent(goal, projectId)
-      setResult(res)
+      const r = await api.agentHistory(projectId)
+      setMessages(r.messages || [])
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    loadHistory()
+  }, [projectId])
+
+  const send = async (textOverride?: string) => {
+    const prompt = (textOverride ?? goal).trim()
+    if (!prompt) return
+    setBusy(true)
+    setGoal('')
+    try {
+      await api.runAgent(prompt, projectId)
+      await loadHistory()
     } catch (e: any) {
-      setResult({ reply: `Ошибка: ${e?.message}`, trace: [] })
+      setMessages((m) => [
+        ...m,
+        { id: String(Date.now()), role: 'assistant', content: `Ошибка: ${e?.message}` },
+      ])
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <div>
-      <div className="card">
-        <h2>Встроенный ИИ-агент VANTA</h2>
-        <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-          Агент самостоятельно анализирует проект, ищет моменты, составляет план монтажа, рендерит клипы, проверяет A/V целостность и исправляет недостатки.
-        </p>
-        <textarea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} />
-        <div className="row" style={{ marginTop: 10 }}>
-          <button className="primary" disabled={busy} onClick={run}>
-            {busy ? 'Агент работает...' : 'Запустить агента'}
+    <div className="card">
+      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+        <div>
+          <h2 style={{ margin: 0 }}>Встроенный ИИ-Монтажёр</h2>
+          <p style={{ color: 'var(--muted)', margin: '4px 0 0', fontSize: 13 }}>
+            Управляйте поиском моментов, повторным монтажом, шаблонами и проверкой качества обычным текстом.
+          </p>
+        </div>
+        <div className="row">
+          <span className="badge">Проект: {projectId || 'не выбран'}</span>
+          <button
+            className="secondary"
+            onClick={() => api.clearAgentHistory(projectId).then(() => setMessages([]))}
+          >
+            Очистить чат
           </button>
-          <span className="mono" style={{ color: 'var(--muted)' }}>
-            Активный проект: {projectId || 'не выбран'}
-          </span>
         </div>
       </div>
 
-      {result && (
-        <div className="card">
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <h3>Результат работы агента</h3>
-            <span className="badge ok">{result.mode} {result.provider ? `· ${result.provider}` : ''}</span>
+      <div className="row" style={{ marginBottom: 12 }}>
+        {QUICK_PROMPTS.map((q) => (
+          <button key={q} className="secondary" disabled={busy} onClick={() => send(q)} style={{ fontSize: 12 }}>
+            ✦ {q}
+          </button>
+        ))}
+      </div>
+
+      <div className="chat-feed">
+        {messages.length === 0 && (
+          <div style={{ padding: 28, textAlign: 'center', color: 'var(--muted)' }}>
+            Напишите задачу ИИ-монтажёру или выберите быструю команду выше.
           </div>
-          <p>{result.reply}</p>
-          {result.trace?.length > 0 && (
-            <div>
-              <h4>Журнал вызовов инструментов ({result.trace.length})</h4>
-              {result.trace.map((t: any, i: number) => (
-                <pre key={i} className="mono" style={{ background: 'var(--bg)', padding: 10, borderRadius: 6, overflowX: 'auto' }}>
-                  {JSON.stringify(t, null, 2)}
-                </pre>
-              ))}
+        )}
+        {messages.map((m) => (
+          <div key={m.id} className={`chat-bubble ${m.role}`}>
+            <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
+              {m.role === 'user' ? 'Вы' : 'VANTA ИИ-Монтажёр'}
             </div>
-          )}
-        </div>
-      )}
+            <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+            {m.trace && m.trace.length > 0 && (
+              <details style={{ marginTop: 8 }}>
+                <summary className="mono" style={{ cursor: 'pointer', color: 'var(--platinum-2)' }}>
+                  Выполненные инструменты ({m.trace.length})
+                </summary>
+                {m.trace.map((t: any, i: number) => (
+                  <pre key={i} className="mono" style={{ background: 'var(--obsidian-0)', padding: 8, borderRadius: 6, overflowX: 'auto', margin: '6px 0 0' }}>
+                    {JSON.stringify(t, null, 2)}
+                  </pre>
+                ))}
+              </details>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <div className="row">
+        <input
+          style={{ flex: 1, padding: '11px 14px' }}
+          placeholder="Например: перемонтируй последний клип в 9:16 с шаблоном hype_shorts и без пауз..."
+          value={goal}
+          onChange={(e) => setGoal(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !busy) send()
+          }}
+        />
+        <button className="primary" disabled={busy || !goal.trim()} onClick={() => send()}>
+          {busy ? 'Выполняю...' : 'Отправить'}
+        </button>
+      </div>
     </div>
   )
 }

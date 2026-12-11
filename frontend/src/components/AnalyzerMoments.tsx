@@ -8,11 +8,33 @@ interface Props {
   onOpenInStudio: (moment: MomentItem) => void
 }
 
+const BREAKDOWN_LABELS: Record<string, string> = {
+  dialogue_context: 'Диалог',
+  humor_sarcasm: 'Юмор / Сарказм',
+  emotion_reaction: 'Эмоции',
+  unexpectedness: 'Неожиданность',
+  viewer_reaction: 'Чат',
+  game_events: 'Игра',
+  completeness: 'Завершённость',
+  retention_potential: 'Удержание',
+  hook_and_outro: 'Хук / Финал',
+}
+
+function fmtSec(s: number): string {
+  const m = Math.floor(s / 60)
+  const r = Math.floor(s % 60)
+  return `${m}:${String(r).padStart(2, '0')}`
+}
+
 export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: Props) {
   const [projects, setProjects] = useState<ProjectItem[]>([])
   const [detail, setDetail] = useState<any>(null)
   const [query, setQuery] = useState('')
   const [searchHits, setSearchHits] = useState<MomentItem[] | null>(null)
+  const [selectedIdx, setSelectedIdx] = useState<number[]>([])
+  const [batchAspect, setBatchAspect] = useState('9:16')
+  const [batchMsg, setBatchMsg] = useState('')
+  const [momentRatings, setMomentRatings] = useState<Record<number, 1 | -1>>({})
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -27,6 +49,7 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
   const loadDetail = async (id: string) => {
     const r = await api.projectDetail(id)
     setDetail(r)
+    setSelectedIdx([])
   }
 
   useEffect(() => {
@@ -39,6 +62,7 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
     try {
       const r = await api.searchProject(projectId, query)
       setSearchHits(r.hits || [])
+      setSelectedIdx([])
     } finally {
       setBusy(false)
     }
@@ -58,16 +82,40 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
   const moments: MomentItem[] = searchHits ?? detail?.project?.moments ?? []
   const heatmap: any[] = detail?.heatmap || []
 
+  const toggleSelect = (i: number) => {
+    setSelectedIdx((prev) => (prev.includes(i) ? prev.filter((x) => x !== i) : [...prev, i]))
+  }
+
+  const runBatchExport = async () => {
+    if (!projectId || !selectedIdx.length) return
+    setBusy(true)
+    setBatchMsg(`Пакетный экспорт ${selectedIdx.length} клипов (NVENC)...`)
+    try {
+      const chosen = selectedIdx.map((i) => moments[i]).filter(Boolean)
+      const r = await api.batchRender(projectId, {
+        moments: chosen,
+        aspect: batchAspect,
+        template: 'vanta_obsidian',
+      })
+      setBatchMsg(`Готово! Смонтировано клипов: ${r.count}. Откройте «Студию и экспорт».`)
+      setSelectedIdx([])
+    } catch (e: any) {
+      setBatchMsg(`Ошибка пакетного экспорта: ${e?.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div>
       <div className="card row" style={{ justifyContent: 'space-between' }}>
         <div className="row">
-          <label>
-            Проект:&nbsp;
+          <label style={{ color: 'var(--platinum-2)' }}>
+            Стрим:&nbsp;
             <select value={projectId || ''} onChange={(e) => onSelectProject(e.target.value)}>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.title} ({Math.round(p.duration || 0)}с)
+                  {p.title} ({Math.round((p.duration || 0) / 60)} мин)
                 </option>
               ))}
             </select>
@@ -79,12 +127,15 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
 
         <div className="row">
           <input
-            placeholder="Поиск момента по тексту/событию..."
+            placeholder="Найти момент: юмор, сарказм, крипер, клатч..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            style={{ width: 260 }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') runSearch()
+            }}
+            style={{ width: 310 }}
           />
-          <button className="primary" disabled={!projectId || busy} onClick={runSearch}>
+          <button className="primary" disabled={!projectId || busy || !query.trim()} onClick={runSearch}>
             Найти
           </button>
           {searchHits && (
@@ -97,17 +148,19 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
 
       {heatmap.length > 0 && (
         <div className="card">
-          <h3>Тепловая карта активности (Аудио + Чат)</h3>
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+            <h3 style={{ margin: 0 }}>Карта активности стрима (Речь + Чат)</h3>
+            <span className="mono" style={{ color: 'var(--muted)' }}>
+              {heatmap.length} интервалов по 10с
+            </span>
+          </div>
           <div className="heatmap-bar">
-            {heatmap.slice(0, 140).map((b, i) => (
+            {heatmap.slice(0, 180).map((b, i) => (
               <div
                 key={i}
-                className="heat-col"
-                style={{
-                  height: `${Math.max(8, Math.round((b.combined || 0) * 100))}%`,
-                  background: b.combined > 0.65 ? 'var(--accent-2)' : 'var(--accent)',
-                }}
-                title={`${b.time}s | audio=${b.audio} chat=${b.chat}`}
+                className={`heat-col ${b.combined > 0.6 ? 'hot' : ''}`}
+                style={{ height: `${Math.max(8, Math.round((b.combined || 0) * 100))}%` }}
+                title={`${fmtSec(b.time)} | audio=${b.audio} chat=${b.chat}`}
               />
             ))}
           </div>
@@ -115,28 +168,101 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
       )}
 
       <div className="card">
-        <h3>Найденные моменты ({moments.length})</h3>
-        {moments.length === 0 && <p style={{ color: 'var(--muted)' }}>Моменты ещё не найдены или выберите обработанный проект.</p>}
+        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+          <h3 style={{ margin: 0 }}>
+            {searchHits ? `Результаты поиска (${moments.length})` : `Лучшие моменты (${moments.length})`}
+          </h3>
+          {selectedIdx.length > 0 && (
+            <div className="row">
+              <select value={batchAspect} onChange={(e) => setBatchAspect(e.target.value)}>
+                <option value="9:16">9:16 Вертикальный</option>
+                <option value="16:9">16:9 Горизонтальный</option>
+                <option value="1:1">1:1 Квадрат</option>
+              </select>
+              <button className="primary" disabled={busy} onClick={runBatchExport}>
+                Экспортировать выбранные ({selectedIdx.length})
+              </button>
+            </div>
+          )}
+        </div>
+        {batchMsg && <p className="mono" style={{ color: 'var(--ok)', marginTop: 0 }}>{batchMsg}</p>}
+        {moments.length === 0 && (
+          <p style={{ color: 'var(--muted)' }}>Моменты не найдены или выберите обработанный стрим.</p>
+        )}
+
         {moments.map((m, i) => (
-          <div key={i} className="card" style={{ background: 'var(--bg)', marginBottom: 10 }}>
+          <div key={i} className="sub-card">
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <strong>{m.title}</strong>
+              <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={selectedIdx.includes(i)}
+                  onChange={() => toggleSelect(i)}
+                />
+                <strong style={{ fontSize: 15 }}>{m.title}</strong>
+              </label>
               <div className="row">
-                <span className="badge ok">VANTA Score: {m.score}</span>
+                <span className="badge ok">VANTA Score {m.score}</span>
                 {m.game && <span className="badge">{m.game.toUpperCase()}</span>}
-                <span className="mono">{m.start.toFixed(1)}s – {m.end.toFixed(1)}s</span>
+                <span className="mono" style={{ color: 'var(--platinum-2)' }}>
+                  {fmtSec(m.start)} – {fmtSec(m.end)} ({Math.round(m.end - m.start)}с)
+                </span>
               </div>
             </div>
-            <p style={{ color: 'var(--muted)', margin: '6px 0' }}>{m.text}</p>
-            <div className="row" style={{ justifyContent: 'space-between' }}>
+
+            {m.explanation && (
+              <p style={{ color: 'var(--gold)', margin: '8px 0 4px', fontSize: 13 }}>
+                ✦ {m.explanation}
+              </p>
+            )}
+            <p style={{ color: 'var(--muted)', margin: '4px 0 8px', lineHeight: 1.45 }}>{m.text}</p>
+
+            {m.score_breakdown && (
+              <div className="score-grid">
+                {Object.entries(m.score_breakdown).slice(0, 6).map(([k, v]) => (
+                  <div key={k} className="score-chip">
+                    <span>{BREAKDOWN_LABELS[k] || k}</span>
+                    <strong className="mono">{Math.round(v)}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="row" style={{ justifyContent: 'space-between', marginTop: 10 }}>
               <div className="row">
                 {(m.reasons || []).map((r, ri) => (
                   <span key={ri} className="badge warn">{r}</span>
                 ))}
               </div>
-              <button className="primary" onClick={() => onOpenInStudio(m)}>
-                В редактор
-              </button>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className={momentRatings[i] === 1 ? 'primary' : 'secondary'}
+                  style={{ padding: '6px 10px' }}
+                  title="Нравится момент (обучить VANTA)"
+                  onClick={async () => {
+                    await api.rateClip(`moment_${projectId}_${Math.round(m.start)}`, 1, projectId, (m as any).features)
+                    setMomentRatings((prev) => ({ ...prev, [i]: 1 }))
+                    setBatchMsg('👍 Предпочтение сохранено для будущего ранжирования.')
+                  }}
+                >
+                  👍
+                </button>
+                <button
+                  className={momentRatings[i] === -1 ? 'primary' : 'secondary'}
+                  style={{ padding: '6px 10px' }}
+                  title="Не нравится момент (обучить VANTA)"
+                  onClick={async () => {
+                    await api.rateClip(`moment_${projectId}_${Math.round(m.start)}`, -1, projectId, (m as any).features)
+                    setMomentRatings((prev) => ({ ...prev, [i]: -1 }))
+                    setBatchMsg('👎 Предпочтение сохранено — похожие моменты будут понижаться.')
+                  }}
+                >
+                  👎
+                </button>
+                <button className="primary" onClick={() => onOpenInStudio(m)}>
+                  Открыть в редакторе
+                </button>
+              </div>
             </div>
           </div>
         ))}

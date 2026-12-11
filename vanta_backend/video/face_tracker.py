@@ -1,13 +1,30 @@
-"""OpenCV face & facecam detection with smoothed tracking for smart reframing."""
+"""VANTA 1.1.1 Real Webcam & Multi-Face Detector (MediaPipe Tasks BlazeFace + Liveness Check).
+
+Eliminates false positives on static anime overlays, logos, Minecraft grass/mobs, and CS2 walls.
+Verifies 3 strict criteria before declaring a real webcam:
+  1. MediaPipe Tasks FaceDetector (blaze_face_short_range.tflite, confidence >= 0.60)
+  2. Temporal persistence (>= 40% of sampled frames) & spatial stability (std < 0.08)
+  3. Temporal liveness (pixel motion inside ROI > 1.0 so static PNG/anime avatars are rejected)
+Also supports detecting 2 independent real camera sources for `dual_cam` and verifying rendered
+camera regions for Visual QC 2.1.
+"""
 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
+
+from ..config import CACHE_DIR
+
+BLAZEFACE_PATH = CACHE_DIR / "models" / "blaze_face_short_range.tflite"
+_MP_DETECTOR: Any = None
+_MP_TRIED = False
 
 
 def _ascii_safe_path(path: str) -> str:
@@ -24,79 +41,326 @@ def _ascii_safe_path(path: str) -> str:
     return path
 
 
+def _get_mp_detector() -> Any:
+    global _MP_DETECTOR, _MP_TRIED
+    if _MP_TRIED:
+        return _MP_DETECTOR
+    _MP_TRIED = True
+    if not BLAZEFACE_PATH.exists():
+        return None
+    try:
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        opts = vision.FaceDetectorOptions(
+            base_options=mp_python.BaseOptions(model_asset_buffer=BLAZEFACE_PATH.read_bytes()),
+            min_detection_confidence=0.60,
+        )
+        _MP_DETECTOR = vision.FaceDetector.create_from_options(opts)
+    except Exception:
+        _MP_DETECTOR = None
+    return _MP_DETECTOR
+
+
+def _detect_faces_in_frame(frame_bgr: np.ndarray, width: int, height: int) -> list[dict[str, float]]:
+    """Detect real human faces in a single BGR frame using MediaPipe BlazeFace.
+
+    Scans both the full frame and the 4 corner webcam quadrants (42% x 46% each) so small
+    corner Twitch webcams stay well within BlazeFace short-range's 128x128 resolution window.
+    """
+    det = _get_mp_detector()
+    if det is None:
+        return []
+    try:
+        import mediapipe as mp
+
+        rgb_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        fh_px, fw_px = rgb_full.shape[:2]
+        # Scan full frame + 4 corner quadrants where Twitch webcams live
+        qw, qh = int(fw_px * 0.42), int(fh_px * 0.46)
+        tiles: list[tuple[int, int, int, int]] = [(0, 0, fw_px, fh_px)]
+        if fw_px >= 640 and fh_px >= 360:
+            tiles.extend([
+                (0, 0, qw, qh),
+                (fw_px - qw, 0, qw, qh),
+                (0, fh_px - qh, qw, qh),
+                (fw_px - qw, fh_px - qh, qw, qh),
+            ])
+
+        out: list[dict[str, float]] = []
+        for ox, oy, tw, th in tiles:
+            crop = np.ascontiguousarray(rgb_full[oy : oy + th, ox : ox + tw])
+            res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+            if not (res and res.detections):
+                continue
+            for d in res.detections:
+                score = float(d.categories[0].score) if d.categories else 0.0
+                if score < 0.62:
+                    continue
+                bb = d.bounding_box
+                fx = max(0.0, float(ox + bb.origin_x) / max(width, 1))
+                fy = max(0.0, float(oy + bb.origin_y) / max(height, 1))
+                fw = max(0.02, float(bb.width) / max(width, 1))
+                fh = max(0.02, float(bb.height) / max(height, 1))
+                if fw < 0.03 or fh < 0.04 or fw > 0.75 or fh > 0.85:
+                    continue
+                cx, cy = fx + fw * 0.5, fy + fh * 0.5
+                # Deduplicate overlapping full-frame + quadrant detections
+                if any(math.hypot(cx - prev["cx"], cy - prev["cy"]) < 0.08 for prev in out):
+                    continue
+                out.append(
+                    {
+                        "x": fx,
+                        "y": fy,
+                        "w": fw,
+                        "h": fh,
+                        "cx": cx,
+                        "cy": cy,
+                        "score": score,
+                    }
+                )
+        return out
+    except Exception:
+        return []
+
+
+def _expand_face_to_webcam_crop(cx: float, cy: float, fw: float, fh: float) -> dict[str, float]:
+    """Expand a detected human face box cleanly to a head-and-shoulders webcam framing ROI."""
+    crop_w = max(0.20, min(0.46, fw * 2.6))
+    crop_h = max(0.24, min(0.50, fh * 2.5))
+    # Slightly favor below the face (shoulders) and a bit of headroom above
+    x0 = max(0.0, min(1.0 - crop_w, cx - crop_w * 0.5))
+    y0 = max(0.0, min(1.0 - crop_h, cy - crop_h * 0.42))
+    return {
+        "x": round(x0, 4),
+        "y": round(y0, 4),
+        "w": round(crop_w, 4),
+        "h": round(crop_h, 4),
+    }
+
+
+def _corner_from_center(cx: float, cy: float) -> str | None:
+    if cx < 0.35 and cy < 0.45:
+        return "top_left"
+    if cx > 0.65 and cy < 0.45:
+        return "top_right"
+    if cx < 0.35 and cy > 0.55:
+        return "bottom_left"
+    if cx > 0.65 and cy > 0.55:
+        return "bottom_right"
+    return "center"
+
+
 def detect_face_track(
     video_path: Path,
     start_sec: float,
     end_sec: float,
-    sample_fps: float = 2.0,
+    sample_fps: float = 1.5,
 ) -> dict[str, Any]:
-    """Sample frames in [start_sec, end_sec] and compute smoothed face center and facecam region."""
-    cascade_path = _ascii_safe_path(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
-    detector = cv2.CascadeClassifier(cascade_path)
-    if detector.empty():
-        return {"found": False, "cx_norm": 0.5, "cy_norm": 0.5, "corner": None, "points": []}
+    """Detect verified real webcam(s) in [start_sec, end_sec] with anti-static-overlay liveness check.
+
+    NEVER returns a fake webcam ROI when no real live human face is confirmed.
+    """
+    empty = {
+        "found": False,
+        "is_real_webcam": False,
+        "webcam_count": 0,
+        "cx_norm": 0.5,
+        "cy_norm": 0.5,
+        "corner": None,
+        "cam1_crop": None,
+        "cam2_crop": None,
+        "points": [],
+        "rejected_static": 0,
+        "detector": "mediapipe_blazeface",
+    }
+    if not video_path or not Path(video_path).exists():
+        return empty
 
     cap = cv2.VideoCapture(_ascii_safe_path(str(video_path)))
     if not cap.isOpened():
-        return {"found": False, "cx_norm": 0.5, "cy_norm": 0.5, "corner": None, "points": []}
+        return empty
 
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    step_sec = 1.0 / max(sample_fps, 0.5)
+    dur = max(0.5, end_sec - start_sec)
+    n_samples = max(6, min(14, int(round(dur * max(0.5, sample_fps)))))
+    timestamps = [start_sec + dur * (i + 0.5) / n_samples for i in range(n_samples)]
 
-    points: list[dict[str, float]] = []
-    t = start_sec
-    ema_x, ema_y = 0.5, 0.5
-    alpha = 0.35
+    sampled_frames: list[tuple[float, np.ndarray]] = []
+    # Cluster detections by spatial proximity (supports 1 or 2 real webcams)
+    clusters: list[list[dict[str, float]]] = []
 
     try:
-        while t <= end_sec:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+        for ts in timestamps:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(ts * fps)))
             ok, frame = cap.read()
-            if not ok:
-                break
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            # Downscale for fast detection
-            scale = 0.5
-            small = cv2.resize(gray, (0, 0), fx=scale, fy=scale)
-            faces = detector.detectMultiScale(small, scaleFactor=1.15, minNeighbors=5, minSize=(24, 24))
-            if len(faces) > 0:
-                # Pick largest face
-                fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
-                cx = ((fx + fw / 2.0) / scale) / max(width, 1)
-                cy = ((fy + fh / 2.0) / scale) / max(height, 1)
-                if not points:
-                    ema_x, ema_y = cx, cy
-                else:
-                    ema_x = alpha * cx + (1.0 - alpha) * ema_x
-                    ema_y = alpha * cy + (1.0 - alpha) * ema_y
-                points.append({"t": round(t - start_sec, 2), "cx": round(ema_x, 4), "cy": round(ema_y, 4)})
-            t += step_sec
+            if not ok or frame is None:
+                continue
+            sampled_frames.append((ts, frame))
+            faces = _detect_faces_in_frame(frame, width, height)
+            for f in faces:
+                f["t"] = round(ts - start_sec, 2)
+                placed = False
+                for cl in clusters:
+                    mcx = sum(item["cx"] for item in cl) / len(cl)
+                    mcy = sum(item["cy"] for item in cl) / len(cl)
+                    if math.hypot(f["cx"] - mcx, f["cy"] - mcy) < 0.16:
+                        cl.append(f)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append([f])
     finally:
         cap.release()
 
-    if not points:
-        return {"found": False, "cx_norm": 0.5, "cy_norm": 0.5, "corner": None, "points": []}
+    if not sampled_frames or not clusters:
+        return empty
 
-    avg_cx = sum(p["cx"] for p in points) / len(points)
-    avg_cy = sum(p["cy"] for p in points) / len(points)
+    total_frames = len(sampled_frames)
+    verified_cams: list[dict[str, Any]] = []
+    rejected_static = 0
 
-    # Detect if face is consistently in a webcam corner (left/right, top/bottom)
-    corner = None
-    if avg_cx < 0.32 and avg_cy < 0.42:
-        corner = "top_left"
-    elif avg_cx > 0.68 and avg_cy < 0.42:
-        corner = "top_right"
-    elif avg_cx < 0.32 and avg_cy > 0.58:
-        corner = "bottom_left"
-    elif avg_cx > 0.68 and avg_cy > 0.58:
-        corner = "bottom_right"
+    for cl in sorted(clusters, key=len, reverse=True):
+        # Criterion 1: Temporal persistence (>= 40% of frames, at least 3 hits)
+        min_hits = max(3, int(math.ceil(total_frames * 0.40)))
+        if len(cl) < min_hits:
+            continue
+
+        avg_cx = sum(p["cx"] for p in cl) / len(cl)
+        avg_cy = sum(p["cy"] for p in cl) / len(cl)
+        avg_fw = sum(p["w"] for p in cl) / len(cl)
+        avg_fh = sum(p["h"] for p in cl) / len(cl)
+        avg_score = sum(p["score"] for p in cl) / len(cl)
+
+        # Criterion 2: Spatial stability (a real webcam stays in a fixed rectangle)
+        std_cx = math.sqrt(sum((p["cx"] - avg_cx) ** 2 for p in cl) / len(cl))
+        std_cy = math.sqrt(sum((p["cy"] - avg_cy) ** 2 for p in cl) / len(cl))
+        if std_cx > 0.08 or std_cy > 0.08:
+            continue
+
+        crop = _expand_face_to_webcam_crop(avg_cx, avg_cy, avg_fw, avg_fh)
+
+        # Criterion 3: Liveness check (reject static PNGs, anime avatars, logos!)
+        rx0 = max(0, int(crop["x"] * width))
+        ry0 = max(0, int(crop["y"] * height))
+        rx1 = min(width, int((crop["x"] + crop["w"]) * width))
+        ry1 = min(height, int((crop["y"] + crop["h"]) * height))
+        diffs: list[float] = []
+        prev_gray: np.ndarray | None = None
+        for _, frm in sampled_frames:
+            roi = frm[ry0:ry1, rx0:rx1]
+            if roi.size == 0:
+                continue
+            g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            if prev_gray is not None and prev_gray.shape == g.shape:
+                diffs.append(float(np.mean(cv2.absdiff(g, prev_gray))))
+            prev_gray = g
+
+        mean_motion = sum(diffs) / max(len(diffs), 1)
+        if mean_motion < 1.0:
+            rejected_static += 1
+            continue
+
+        verified_cams.append(
+            {
+                "cx_norm": round(avg_cx, 4),
+                "cy_norm": round(avg_cy, 4),
+                "corner": _corner_from_center(avg_cx, avg_cy),
+                "crop": crop,
+                "confidence": round(avg_score, 3),
+                "motion": round(mean_motion, 2),
+                "hits": len(cl),
+                "points": [{"t": p["t"], "cx": round(p["cx"], 4), "cy": round(p["cy"], 4)} for p in cl],
+            }
+        )
+
+    if not verified_cams:
+        empty["rejected_static"] = rejected_static
+        return empty
+
+    primary = verified_cams[0]
+    secondary = verified_cams[1] if len(verified_cams) >= 2 else None
 
     return {
         "found": True,
-        "cx_norm": round(avg_cx, 4),
-        "cy_norm": round(avg_cy, 4),
-        "corner": corner,
-        "points": points,
+        "is_real_webcam": True,
+        "webcam_count": len(verified_cams),
+        "cx_norm": primary["cx_norm"],
+        "cy_norm": primary["cy_norm"],
+        "corner": primary["corner"],
+        "cam1_crop": primary["crop"],
+        "cam2_crop": secondary["crop"] if secondary else None,
+        "confidence": primary["confidence"],
+        "motion": primary["motion"],
+        "points": primary["points"],
+        "rejected_static": rejected_static,
+        "detector": "mediapipe_blazeface",
+    }
+
+
+def verify_rendered_camera_region(
+    mp4_path: Path,
+    region_box: dict[str, Any],
+    sample_count: int = 5,
+) -> dict[str, Any]:
+    """Visual QC 2.1 helper: verify that a rendered camera region actually contains a live human face."""
+    cap = cv2.VideoCapture(_ascii_safe_path(str(mp4_path)))
+    if not cap.isOpened():
+        return {"has_live_face": False, "face_hits": 0, "samples": 0, "mean_motion": 0.0, "reason": "cannot_open"}
+
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1080)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1920)
+    total_f = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+
+    x0 = max(0, int(region_box.get("x", 0)))
+    y0 = max(0, int(region_box.get("y", 0)))
+    x1 = min(w, x0 + max(16, int(region_box.get("w", 100))))
+    y1 = min(h, y0 + max(16, int(region_box.get("h", 100))))
+
+    face_hits = 0
+    samples = 0
+    diffs: list[float] = []
+    prev_gray: np.ndarray | None = None
+
+    try:
+        for i in range(sample_count):
+            f_idx = max(0, min(total_f - 1, int(total_f * (i + 0.5) / max(sample_count, 1))))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, frm = cap.read()
+            if not ok or frm is None:
+                continue
+            roi = frm[y0:y1, x0:x1]
+            if roi.size == 0:
+                continue
+            samples += 1
+            faces = _detect_faces_in_frame(roi, roi.shape[1], roi.shape[0])
+            if faces:
+                face_hits += 1
+            g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            if prev_gray is not None and prev_gray.shape == g.shape:
+                diffs.append(float(np.mean(cv2.absdiff(g, prev_gray))))
+            prev_gray = g
+    finally:
+        cap.release()
+
+    mean_motion = sum(diffs) / max(len(diffs), 1)
+    has_live_face = samples > 0 and (face_hits / samples) >= 0.40 and mean_motion >= 0.8
+    reason = "ok"
+    if samples == 0:
+        reason = "empty_samples"
+    elif face_hits == 0:
+        reason = "no_human_face_in_camera"
+    elif mean_motion < 0.8:
+        reason = "static_image_not_live_webcam"
+    elif (face_hits / samples) < 0.40:
+        reason = "intermittent_false_face"
+
+    return {
+        "has_live_face": has_live_face,
+        "face_hits": face_hits,
+        "samples": samples,
+        "mean_motion": round(mean_motion, 2),
+        "reason": reason,
     }

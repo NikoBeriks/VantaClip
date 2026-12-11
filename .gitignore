@@ -1,0 +1,13 @@
+# Secrets & user data (never commit API keys or DPAPI vaults)
+*.dpapi
+vanta_data/
+.env
+.env.*
+
+# Build & caches
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+dist/

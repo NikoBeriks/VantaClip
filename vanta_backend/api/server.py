@@ -3,31 +3,56 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..ai.agent import VantaAgent
 from ..ai.analyzer import analyze_moments, search_moments_by_query
-from ..ai.providers import LLMConfig, PROVIDER_DEFAULTS
+from ..ai.director import build_director_plan
+from ..ai.moment_intelligence import COMPONENT_LICENSES, extract_moment_features
+from ..ai.providers import GEMINI_DEPRECATED_FREE_MODELS, LLMConfig, PROVIDER_DEFAULTS, UnifiedLLMClient, get_quota_status
 from ..ai.transcriber import transcribe_audio_chunked
 from ..config import (
     APP_NAME,
     APP_VERSION,
+    ASSETS_DIR,
     BASE_DIR,
+    CACHE_DIR,
+    DATA_DIR,
     DEFAULT_SETTINGS,
     EXPORTS_DIR,
     PROJECTS_DIR,
     SETTINGS_PATH,
     ensure_dirs,
+)
+from ..core.branding import (
+    AVAILABLE_FONTS,
+    COMPOSITION_MODES,
+    OVERLAY_ANIMATIONS,
+    SAFE_ZONES,
+    TIMING_MODES,
+    check_safe_zone,
+    clamp_layer_to_safe_zone,
+    compose_smart_overlays,
+    delete_template,
+    duplicate_template,
+    get_template,
+    list_templates,
+    load_profile,
+    save_profile,
+    save_template,
 )
 from ..core.hardware import get_system_status
 from ..core.jobs import JobStore
@@ -36,7 +61,24 @@ from ..ingest.chat import analyze_chat_heatmap
 from ..ingest.downloader import ingest_source
 from ..services.monitor import StreamMonitorService
 from ..services.telegram_bot import send_message_to_telegram, send_video_to_telegram
-from ..video.renderer import render_clip
+from ..video.banners import BANNER_PRESETS, list_banner_presets, render_banner_thumbnail_bytes
+from ..video.layouts import (
+    EXPORT_FORMATS,
+    LAYOUT_CATALOG,
+    compute_layout_geometry,
+    delete_custom_layout,
+    load_custom_layouts,
+    save_custom_layout,
+)
+from ..video.motion_studio import (
+    MOTION_EFFECTS,
+    STICKER_CATALOG,
+    STICKER_CATEGORIES,
+    SUPPORTED_IMPORT_EXTS,
+    render_sticker_animated_webp_bytes,
+)
+from ..video.renderer import STYLE_TEMPLATES, render_clip, verify_clip_quality
+from ..video.subtitles import SUBTITLE_PRESETS, list_subtitle_presets
 from ..video.thumbnails import generate_clip_metadata, generate_clip_thumbnail
 
 ensure_dirs()
@@ -71,13 +113,18 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_llm_cfg(settings: dict[str, Any]) -> LLMConfig:
-    prov = settings.get("ai_provider", "ollama")
-    defaults = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["ollama"])
+    prov = settings.get("ai_provider", "gemini")
+    defaults = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["gemini"])
+    model = settings.get("ai_model") or defaults["default_model"]
+    free_only = bool(settings.get("free_only", True))
+    if prov == "gemini" and free_only and model in GEMINI_DEPRECATED_FREE_MODELS:
+        model = PROVIDER_DEFAULTS["gemini"]["default_model"]
     return LLMConfig(
         mode=settings.get("ai_mode", "hybrid"),
         provider=prov,
-        model=settings.get("ai_model") or defaults["default_model"],
+        model=model,
         base_url=settings.get("ai_base_url") or defaults["base_url"],
+        free_only=free_only,
     )
 
 
@@ -143,8 +190,11 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
         else:
             tr = json.loads((proj_dir / "transcript.json").read_text(encoding="utf-8"))
 
-        # Stage 3: Analyze moments
-        store.update_job(job_id, stage="analyzing", progress=0.70, message="Анализ смысла, юмора, чата и игрового контекста...")
+        # Stage 3: Analyze moments (9-stage intelligent pipeline)
+        if store.get_job(job_id).get("status") in ("paused", "cancelled"):  # type: ignore[union-attr]
+            return
+        store.update_job(job_id, stage="analyzing", progress=0.70, message="9-этапный интеллектуальный анализ диалогов, юмора и кадров...")
+        profile = load_profile()
         if not checkpoint.get("analyzed"):
             chat_heat = analyze_chat_heatmap(Path(proj["chat_path"]), float(proj["duration"] or 0.0))
             analysis = analyze_moments(
@@ -154,21 +204,66 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                 game_hint=proj.get("game_hint", "auto"),
                 chapters=checkpoint.get("chapters"),
                 llm_cfg=_build_llm_cfg(settings),
+                min_clip_sec=float(profile.get("target_clip_min_sec", 18)),
+                max_clip_sec=float(profile.get("target_clip_max_sec", 50)),
+                video_path=Path(proj["video_path"]) if proj.get("video_path") else None,
+                auto_count=bool(profile.get("auto_clip_count", True)),
+                preference_weights=store.get_preference_weights(),
+                free_only=bool(settings.get("free_only", True)),
             )
             store.update_project(proj_id, moments_json=json.dumps(analysis["moments"], ensure_ascii=False))
             (proj_dir / "heatmap.json").write_text(json.dumps(analysis["heatmap"]), encoding="utf-8")
+            (proj_dir / "analysis_stages.json").write_text(json.dumps(analysis.get("stages") or [], ensure_ascii=False, indent=2), encoding="utf-8")
             checkpoint["analyzed"] = True
             store.update_job(job_id, checkpoint=checkpoint, progress=0.80)
         else:
             analysis = {"moments": proj.get("moments") or []}
 
-        # Stage 4: Auto-render top moments
+        # Stage 4: Auto-render top moments with Streamer Profile + Default Template + Individual Edit Plan
+        if store.get_job(job_id).get("status") in ("paused", "cancelled"):  # type: ignore[union-attr]
+            return
         if auto_render and not checkpoint.get("rendered"):
-            store.update_job(job_id, stage="rendering", progress=0.82, message="Автоматический монтаж лучших клипов (NVENC)...")
-            top_moments = (analysis.get("moments") or [])[:3]
-            aspect = settings.get("default_aspect", "9:16")
+            store.update_job(job_id, stage="rendering", progress=0.82, message="Автоматический монтаж с персональным оформлением (NVENC)...")
+            top_moments = (analysis.get("moments") or [])[:4]
+            tpl_obj = get_template(str(profile.get("default_template_id", "vanta_obsidian")))
+            aspect = str(profile.get("export_format") or settings.get("default_aspect", "9:16"))
+            safe_zone = str(profile.get("safe_zone_platform", "tiktok"))
             for idx, m in enumerate(top_moments):
+                if store.get_job(job_id).get("status") in ("paused", "cancelled"):  # type: ignore[union-attr]
+                    return
                 meta = generate_clip_metadata(m.get("title", f"Clip {idx+1}"), m.get("text", ""), m.get("game", "auto"))
+                plan = m.get("edit_plan") or {}
+                layout = str(plan.get("layout") or (tpl_obj or {}).get("layout") or "split")
+                sub_preset = str(plan.get("subtitle_preset") or profile.get("subtitle_preset") or "obsidian_minimal")
+                sub_scale = float(plan.get("subtitle_scale") or (tpl_obj or {}).get("subtitle_scale") or 1.0)
+                transition = str(plan.get("transition") or (tpl_obj or {}).get("transition") or "fade")
+                sfx_style = str(plan.get("sfx_style") or (tpl_obj or {}).get("sfx_style") or "whoosh")
+                add_zoom = bool(plan.get("add_zoom", (tpl_obj or {}).get("add_zoom", True)))
+                overlays = list((tpl_obj or {}).get("overlays") or [])
+                if not overlays and profile.get("auto_apply_profile", True) and profile.get("twitch_nick"):
+                    overlays = compose_smart_overlays(
+                        profile,
+                        mode=str(plan.get("composition_mode") or profile.get("edit_style", "auto")),
+                        platform=safe_zone,
+                        has_webcam=bool((m.get("visual") or {}).get("face_detected", False)),
+                        game=str(m.get("game", proj.get("game_hint", "auto"))),
+                        clip_title=meta["title"],
+                    )
+                timeline = {
+                    "template": (tpl_obj or {}).get("id", "vanta_obsidian"),
+                    "subtitle_preset": sub_preset,
+                    "subtitle_scale": sub_scale,
+                    "transition": transition,
+                    "sfx_style": sfx_style,
+                    "remove_silence": True,
+                    "add_subtitles": True,
+                    "add_zoom": add_zoom,
+                    "normalize_audio": bool(profile.get("normalize_audio", True)),
+                    "denoise_audio": bool(profile.get("denoise_audio", False)),
+                    "safe_zone_platform": safe_zone,
+                    "overlays": overlays,
+                    "edit_plan": plan,
+                }
                 clip = store.save_clip(
                     project_id=proj_id,
                     title=meta["title"],
@@ -178,7 +273,8 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                     score=float(m.get("score", 50.0)),
                     reasons=m.get("reasons", []),
                     aspect=aspect,
-                    layout="split",
+                    layout=layout,
+                    timeline=timeline,
                 )
                 out_mp4 = EXPORTS_DIR / proj_id / f"{clip['id']}_{aspect.replace(':', 'x')}.mp4"
                 render_clip(
@@ -188,8 +284,22 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                     end_sec=float(m["end"]),
                     out_mp4=out_mp4,
                     aspect=aspect,
-                    layout="split",
+                    layout=layout,
+                    remove_silence=True,
+                    add_subtitles=True,
+                    add_zoom=add_zoom,
+                    add_sfx=sfx_style != "none",
                     use_nvenc=bool(settings.get("use_nvenc", True)),
+                    subtitle_preset=sub_preset,
+                    subtitle_scale=sub_scale,
+                    transition=transition,
+                    sfx_style=sfx_style,
+                    overlays=overlays,
+                    safe_zone_platform=safe_zone,
+                    normalize_audio=timeline["normalize_audio"],
+                    denoise_audio=timeline["denoise_audio"],
+                    game_hint=str(m.get("game", proj.get("game_hint", "auto"))),
+                    clip_title=meta["title"],
                 )
                 thumb_path = EXPORTS_DIR / proj_id / f"{clip['id']}.jpg"
                 try:
@@ -206,7 +316,8 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                     score=float(m.get("score", 50.0)),
                     reasons=m.get("reasons", []),
                     aspect=aspect,
-                    layout="split",
+                    layout=layout,
+                    timeline=timeline,
                     export_path=str(out_mp4),
                     thumbnail_path=str(thumb_path) if thumb_path else None,
                 )
@@ -231,17 +342,19 @@ def _enqueue_from_monitor(url: str, platform: str) -> None:
 
 monitor_service = StreamMonitorService(store, _enqueue_from_monitor, interval_sec=load_settings().get("monitor_interval_sec", 120))
 
-app = FastAPI(title=APP_NAME, version=APP_VERSION)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-
-@app.on_event("startup")
-def _on_startup() -> None:
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
     recoverable = store.mark_interrupted_on_startup()
     for j in recoverable:
         if j["status"] == "queued":
             _EXECUTOR.submit(_run_pipeline_job, j["id"], None, None, True)
     monitor_service.start()
+    yield
+    monitor_service.stop()
+
+
+app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=_lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 class ImportRequest(BaseModel):
@@ -270,11 +383,85 @@ class ClipSaveRequest(BaseModel):
 
 class RenderRequest(BaseModel):
     aspect: str = "9:16"
+    layout: str = "blur_backdrop"
+    remove_silence: bool = False
+    add_subtitles: bool = True
+    add_zoom: bool = False
+    add_sfx: bool = False
+    subtitle_preset: str = "viral_white_yellow"
+    subtitle_scale: float = 1.0
+    transition: str = "none"
+    sfx_style: str = "none"
+    censor_profanity: bool = False
+    template: str | None = None
+    custom_subtitles: list[dict[str, Any]] | None = None
+    overlays: list[dict[str, Any]] | None = None
+    banners: list[dict[str, Any]] | None = None
+    stickers: list[dict[str, Any]] | None = None
+    split_ratio: float | None = None
+    cam1_crop: dict[str, float] | None = None
+    cam2_crop: dict[str, float] | None = None
+    custom_regions: list[dict[str, Any]] | None = None
+    force_layout: bool = False
+    game_zoom: float | None = None
+    enable_dynamic_composition: bool = False
+    rotate_banners: bool = False
+    safe_zone_platform: str = "tiktok"
+    normalize_audio: bool = True
+    denoise_audio: bool = False
+    volume_gain: float = 1.0
+    cut_ranges: list[list[float]] | None = None
+    music_path: str | None = None
+    music_volume: float = 0.12
+    music_rights_confirmed: bool = False
+
+
+class BatchRenderRequest(BaseModel):
+    moments: list[dict[str, Any]] = Field(..., min_length=1)
+    aspect: str = "9:16"
     layout: str = "split"
+    template: str = "vanta_obsidian"
+    subtitle_preset: str = "obsidian_minimal"
+    subtitle_scale: float = 1.0
+    transition: str = "fade"
+    sfx_style: str = "whoosh"
     remove_silence: bool = True
     add_subtitles: bool = True
     add_zoom: bool = True
-    add_sfx: bool = True
+    safe_zone_platform: str = "tiktok"
+    overlays: list[dict[str, Any]] | None = None
+
+
+class SmartComposeRequest(BaseModel):
+    mode: str = "auto"
+    platform: str = "tiktok"
+    has_webcam: bool = False
+    game: str = "auto"
+    clip_title: str = ""
+
+
+class SafeZoneCheckRequest(BaseModel):
+    layer: dict[str, Any]
+    platform: str = "tiktok"
+    auto_fix: bool = False
+
+
+class AnalyzeRequest(BaseModel):
+    auto_count: bool = True
+    top_k: int = 12
+
+
+class FeedbackRequest(BaseModel):
+    rating: int  # +1 (like) | -1 (dislike)
+    project_id: str | None = None
+    features: dict[str, float] | None = None
+
+
+class ProviderCheckRequest(BaseModel):
+    mode: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
 
 
 class AgentRequest(BaseModel):
@@ -305,6 +492,65 @@ def hardware_status() -> dict[str, Any]:
 @app.get("/api/settings")
 def get_settings_ep() -> dict[str, Any]:
     return {"settings": load_settings(), "secrets_configured": secrets.list_configured(), "providers": PROVIDER_DEFAULTS}
+
+
+@app.get("/api/presets")
+def get_presets_ep() -> dict[str, Any]:
+    return {
+        "subtitle_presets": {k: v["label"] for k, v in SUBTITLE_PRESETS.items()},
+        "style_templates": STYLE_TEMPLATES,
+        "transitions": ["none", "fade", "flash"],
+        "sfx_styles": ["none", "whoosh", "pop", "impact", "riser", "ding"],
+    }
+
+
+@app.post("/api/providers/test")
+def test_provider_ep(req: ProviderCheckRequest) -> dict[str, Any]:
+    settings = load_settings()
+    prov = req.provider or settings.get("ai_provider", "ollama")
+    defaults = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["ollama"])
+    cfg = LLMConfig(
+        mode=req.mode or settings.get("ai_mode", "hybrid"),
+        provider=prov,
+        model=req.model or settings.get("ai_model") or defaults["default_model"],
+        base_url=req.base_url or settings.get("ai_base_url") or defaults["base_url"],
+    )
+    return UnifiedLLMClient(cfg, secrets=secrets).test_connection()
+
+
+@app.post("/api/providers/models")
+def list_provider_models_ep(req: ProviderCheckRequest) -> dict[str, Any]:
+    settings = load_settings()
+    prov = req.provider or settings.get("ai_provider", "ollama")
+    defaults = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["ollama"])
+    cfg = LLMConfig(
+        mode=req.mode or settings.get("ai_mode", "hybrid"),
+        provider=prov,
+        model=req.model or settings.get("ai_model") or defaults["default_model"],
+        base_url=req.base_url or settings.get("ai_base_url") or defaults["base_url"],
+        free_only=bool(settings.get("free_only", True)),
+    )
+    return UnifiedLLMClient(cfg, secrets=secrets).list_models()
+
+
+@app.get("/api/ai/quota")
+def ai_quota_ep() -> dict[str, Any]:
+    return get_quota_status()
+
+
+@app.post("/api/ai/select-best-free")
+def select_best_free_ep(req: ProviderCheckRequest) -> dict[str, Any]:
+    settings = load_settings()
+    prov = req.provider or settings.get("ai_provider", "gemini")
+    defaults = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["gemini"])
+    cfg = LLMConfig(
+        mode="hybrid",
+        provider=prov,
+        model=req.model or defaults["default_model"],
+        base_url=req.base_url or defaults["base_url"],
+        free_only=True,
+    )
+    return UnifiedLLMClient(cfg, secrets=secrets).select_best_free_model()
 
 
 @app.post("/api/settings")
@@ -348,6 +594,24 @@ def resume_job_ep(job_id: str) -> dict[str, Any]:
     return {"ok": True, "job": store.get_job(job_id)}
 
 
+@app.post("/api/jobs/{job_id}/pause")
+def pause_job_ep(job_id: str) -> dict[str, Any]:
+    job = store.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    store.update_job(job_id, status="paused", message="Задача на паузе")
+    return {"ok": True, "job": store.get_job(job_id)}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job_ep(job_id: str) -> dict[str, Any]:
+    job = store.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    store.update_job(job_id, status="cancelled", message="Задача отменена пользователем")
+    return {"ok": True, "job": store.get_job(job_id)}
+
+
 @app.get("/api/projects")
 def list_projects_ep() -> dict[str, Any]:
     return {"projects": store.list_projects()}
@@ -383,21 +647,73 @@ def search_project_ep(project_id: str, req: SearchRequest) -> dict[str, Any]:
 
 
 @app.post("/api/projects/{project_id}/analyze")
-def reanalyze_project_ep(project_id: str) -> dict[str, Any]:
+def reanalyze_project_ep(project_id: str, req: AnalyzeRequest | None = None) -> dict[str, Any]:
     proj = store.get_project(project_id)
     if not proj or not proj.get("transcript_path"):
         raise HTTPException(404, "Project or transcript not found")
     tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8"))
     chat_heat = analyze_chat_heatmap(Path(proj["chat_path"]), float(proj.get("duration") or 0.0))
+    prof = load_profile()
+    settings = load_settings()
     res = analyze_moments(
         tr,
         Path(proj["audio_path"]),
         chat_heat,
         game_hint=proj.get("game_hint", "auto"),
-        llm_cfg=_build_llm_cfg(load_settings()),
+        llm_cfg=_build_llm_cfg(settings),
+        top_k=(req.top_k if req else 12),
+        min_clip_sec=float(prof.get("target_clip_min_sec", 18)),
+        max_clip_sec=float(prof.get("target_clip_max_sec", 50)),
+        video_path=Path(proj["video_path"]) if proj.get("video_path") else None,
+        auto_count=(req.auto_count if req else bool(prof.get("auto_clip_count", True))),
+        preference_weights=store.get_preference_weights(),
+        free_only=bool(settings.get("free_only", True)),
     )
     store.update_project(project_id, moments_json=json.dumps(res["moments"], ensure_ascii=False))
     return res
+
+
+@app.get("/api/clips")
+def list_all_clips_ep() -> dict[str, Any]:
+    return {"clips": store.list_all_clips()}
+
+
+@app.delete("/api/clips/{clip_id}")
+def delete_clip_ep(clip_id: str) -> dict[str, Any]:
+    ok = store.delete_clip(clip_id)
+    if not ok:
+        raise HTTPException(404, "Clip not found")
+    return {"ok": True}
+
+
+@app.post("/api/clips/{clip_id}/feedback")
+def clip_feedback_ep(clip_id: str, req: FeedbackRequest) -> dict[str, Any]:
+    clip = store.get_clip(clip_id)
+    feats = req.features
+    if not feats and clip:
+        tl = clip.get("timeline") or {}
+        feats = tl.get("features") or extract_moment_features(
+            {"score_breakdown": tl.get("score_breakdown") or {}, "modality_scores": tl.get("modality_scores") or {}}
+        )
+    saved = store.save_clip_feedback(
+        clip_id=clip_id,
+        rating=req.rating,
+        project_id=req.project_id or (clip["project_id"] if clip else None),
+        features=feats,
+    )
+    return {"ok": True, "feedback": saved, "preference_weights": store.get_preference_weights()}
+
+
+@app.get("/api/intelligence/status")
+def intelligence_status_ep() -> dict[str, Any]:
+    settings = load_settings()
+    return {
+        "engine": "VANTA Moment Intelligence",
+        "free_only": bool(settings.get("free_only", True)),
+        "components": COMPONENT_LICENSES,
+        "feedback_count": len(store.list_clip_feedback()),
+        "preference_weights": store.get_preference_weights(),
+    }
 
 
 @app.post("/api/clips")
@@ -425,6 +741,11 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     if not proj or not proj.get("video_path"):
         raise HTTPException(404, "Source video missing")
     tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") else {"segments": []}
+    tl_existing = dict(clip.get("timeline") or {})
+    eff_overlays = req.overlays if req.overlays is not None else tl_existing.get("overlays")
+    eff_banners = req.banners if req.banners is not None else tl_existing.get("banners")
+    eff_stickers = req.stickers if req.stickers is not None else tl_existing.get("stickers")
+    eff_cuts = req.cut_ranges if req.cut_ranges is not None else tl_existing.get("cut_ranges")
     out_mp4 = EXPORTS_DIR / proj["id"] / f"{clip_id}_{req.aspect.replace(':', 'x')}.mp4"
     res = render_clip(
         video_path=Path(proj["video_path"]),
@@ -439,12 +760,70 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
         add_zoom=req.add_zoom,
         add_sfx=req.add_sfx,
         use_nvenc=bool(load_settings().get("use_nvenc", True)),
+        subtitle_preset=req.subtitle_preset,
+        subtitle_scale=req.subtitle_scale,
+        transition=req.transition,
+        sfx_style=req.sfx_style,
+        censor_profanity=req.censor_profanity,
+        custom_subtitles=req.custom_subtitles or tl_existing.get("custom_subtitles"),
+        template=req.template,
+        overlays=eff_overlays,
+        banners=eff_banners,
+        stickers=eff_stickers,
+        split_ratio=req.split_ratio if req.split_ratio is not None else tl_existing.get("split_ratio"),
+        cam1_crop=req.cam1_crop or tl_existing.get("cam1_crop"),
+        cam2_crop=req.cam2_crop or tl_existing.get("cam2_crop"),
+        custom_regions=req.custom_regions or tl_existing.get("custom_regions"),
+        force_layout=req.force_layout,
+        game_zoom=req.game_zoom if req.game_zoom is not None else tl_existing.get("game_zoom"),
+        enable_dynamic_composition=req.enable_dynamic_composition,
+        rotate_banners=req.rotate_banners,
+        safe_zone_platform=req.safe_zone_platform,
+        normalize_audio=req.normalize_audio,
+        denoise_audio=req.denoise_audio,
+        volume_gain=req.volume_gain,
+        cut_ranges=eff_cuts,
+        game_hint=str(proj.get("game_hint", "auto")),
+        clip_title=clip["title"],
+        music_path=req.music_path or tl_existing.get("music_path"),
+        music_volume=req.music_volume,
+        music_rights_confirmed=bool(req.music_rights_confirmed or tl_existing.get("music_rights_confirmed", False)),
     )
     thumb_path = EXPORTS_DIR / proj["id"] / f"{clip_id}.jpg"
     try:
         generate_clip_thumbnail(out_mp4, 1.5, clip["title"], thumb_path)
     except Exception:
         thumb_path = None  # type: ignore[assignment]
+    tl = dict(tl_existing)
+    tl.update(
+        {
+            "subtitle_preset": req.subtitle_preset,
+            "subtitle_scale": req.subtitle_scale,
+            "transition": req.transition,
+            "sfx_style": req.sfx_style,
+            "censor_profanity": req.censor_profanity,
+            "template": req.template,
+            "remove_silence": req.remove_silence,
+            "add_subtitles": req.add_subtitles,
+            "add_zoom": req.add_zoom,
+            "safe_zone_platform": req.safe_zone_platform,
+            "normalize_audio": req.normalize_audio,
+            "denoise_audio": req.denoise_audio,
+            "volume_gain": req.volume_gain,
+        }
+    )
+    if eff_overlays is not None:
+        tl["overlays"] = eff_overlays
+    if eff_banners is not None:
+        tl["banners"] = eff_banners
+    if eff_stickers is not None:
+        tl["stickers"] = eff_stickers
+    if req.split_ratio is not None:
+        tl["split_ratio"] = req.split_ratio
+    if eff_cuts is not None:
+        tl["cut_ranges"] = eff_cuts
+    if req.custom_subtitles is not None:
+        tl["custom_subtitles"] = req.custom_subtitles
     updated = store.save_clip(
         project_id=proj["id"],
         clip_id=clip_id,
@@ -456,11 +835,110 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
         reasons=clip.get("reasons", []),
         aspect=req.aspect,
         layout=req.layout,
-        timeline=clip.get("timeline", {}),
+        timeline=tl,
         export_path=str(out_mp4),
         thumbnail_path=str(thumb_path) if thumb_path else None,
     )
-    return {"clip": updated, "render": res}
+    qc = verify_clip_quality(out_mp4)
+    return {"clip": updated, "render": res, "qc": qc}
+
+
+@app.get("/api/clips/{clip_id}/qc")
+def clip_qc_ep(clip_id: str) -> dict[str, Any]:
+    clip = store.get_clip(clip_id)
+    if not clip or not clip.get("export_path"):
+        raise HTTPException(404, "Clip or exported MP4 not found")
+    return verify_clip_quality(Path(clip["export_path"]))
+
+
+@app.post("/api/projects/{project_id}/batch-render")
+def batch_render_ep(project_id: str, req: BatchRenderRequest) -> dict[str, Any]:
+    proj = store.get_project(project_id)
+    if not proj or not proj.get("video_path"):
+        raise HTTPException(404, "Project or video missing")
+    tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") else {"segments": []}
+    results = []
+    use_nvenc = bool(load_settings().get("use_nvenc", True))
+    prof = load_profile()
+    tpl_obj = get_template(req.template) or get_template(str(prof.get("default_template_id", "vanta_obsidian")))
+    base_overlays = req.overlays if req.overlays is not None else ((tpl_obj or {}).get("overlays") or [])
+    for idx, m in enumerate(req.moments[:10]):
+        title = str(m.get("title") or f"Клип #{idx + 1}")
+        start_t = float(m.get("start", 0.0))
+        end_t = float(m.get("end", start_t + 25.0))
+        meta = generate_clip_metadata(title, str(m.get("text", "")), str(m.get("game", proj.get("game_hint", "auto"))))
+        clip = store.save_clip(
+            project_id=project_id,
+            title=meta["title"],
+            description=meta["description"],
+            start_time=start_t,
+            end_time=end_t,
+            score=float(m.get("score", 70.0)),
+            reasons=m.get("reasons") or [],
+            aspect=req.aspect,
+            layout=req.layout,
+            timeline={
+                "template": req.template,
+                "subtitle_preset": req.subtitle_preset,
+                "subtitle_scale": req.subtitle_scale,
+                "transition": req.transition,
+                "sfx_style": req.sfx_style,
+                "remove_silence": req.remove_silence,
+                "add_subtitles": req.add_subtitles,
+                "add_zoom": req.add_zoom,
+                "safe_zone_platform": req.safe_zone_platform,
+                "overlays": base_overlays,
+            },
+        )
+        out_mp4 = EXPORTS_DIR / project_id / f"{clip['id']}_{req.aspect.replace(':', 'x')}.mp4"
+        r = render_clip(
+            video_path=Path(proj["video_path"]),
+            transcript=tr,
+            start_sec=start_t,
+            end_sec=end_t,
+            out_mp4=out_mp4,
+            aspect=req.aspect,
+            layout=req.layout,
+            remove_silence=req.remove_silence,
+            add_subtitles=req.add_subtitles,
+            add_zoom=req.add_zoom,
+            add_sfx=req.sfx_style != "none",
+            use_nvenc=use_nvenc,
+            subtitle_preset=req.subtitle_preset,
+            subtitle_scale=req.subtitle_scale,
+            transition=req.transition,
+            sfx_style=req.sfx_style,
+            template=req.template,
+            overlays=base_overlays,
+            safe_zone_platform=req.safe_zone_platform,
+            normalize_audio=bool(prof.get("normalize_audio", True)),
+            denoise_audio=bool(prof.get("denoise_audio", False)),
+            game_hint=str(m.get("game", proj.get("game_hint", "auto"))),
+            clip_title=meta["title"],
+        )
+        thumb_path = EXPORTS_DIR / project_id / f"{clip['id']}.jpg"
+        try:
+            generate_clip_thumbnail(out_mp4, 1.5, meta["title"], thumb_path)
+        except Exception:
+            thumb_path = None  # type: ignore[assignment]
+        updated = store.save_clip(
+            project_id=project_id,
+            clip_id=clip["id"],
+            title=meta["title"],
+            description=meta["description"],
+            start_time=start_t,
+            end_time=end_t,
+            score=float(m.get("score", 70.0)),
+            reasons=m.get("reasons") or [],
+            aspect=req.aspect,
+            layout=req.layout,
+            timeline=clip.get("timeline", {}),
+            export_path=str(out_mp4),
+            thumbnail_path=str(thumb_path) if thumb_path else None,
+        )
+        qc = verify_clip_quality(out_mp4)
+        results.append({"clip": updated, "render": r, "qc": qc})
+    return {"ok": True, "count": len(results), "results": results}
 
 
 @app.post("/api/clips/{clip_id}/telegram")
@@ -477,6 +955,17 @@ def run_agent_ep(req: AgentRequest) -> dict[str, Any]:
     settings = load_settings()
     agent = VantaAgent(store=store, llm_cfg=_build_llm_cfg(settings), settings=settings)
     return agent.run(req.goal, project_id=req.project_id)
+
+
+@app.get("/api/agent/history")
+def agent_history_ep(project_id: str | None = None) -> dict[str, Any]:
+    return {"messages": store.list_agent_messages(project_id)}
+
+
+@app.delete("/api/agent/history")
+def clear_agent_history_ep(project_id: str | None = None) -> dict[str, Any]:
+    store.clear_agent_messages(project_id)
+    return {"ok": True}
 
 
 @app.get("/api/monitors")
@@ -500,15 +989,283 @@ def check_monitors_ep() -> dict[str, Any]:
     return {"results": monitor_service.check_once()}
 
 
+@app.get("/api/profile")
+def get_profile_ep() -> dict[str, Any]:
+    return {"profile": load_profile()}
+
+
+@app.post("/api/profile")
+def save_profile_ep(patch: dict[str, Any]) -> dict[str, Any]:
+    return {"profile": save_profile(patch)}
+
+
+@app.get("/api/branding/meta")
+def branding_meta_ep() -> dict[str, Any]:
+    return {
+        "safe_zones": SAFE_ZONES,
+        "animations": OVERLAY_ANIMATIONS,
+        "timing_modes": TIMING_MODES,
+        "composition_modes": COMPOSITION_MODES,
+        "fonts": AVAILABLE_FONTS,
+    }
+
+
+@app.post("/api/branding/smart-compose")
+def smart_compose_ep(req: SmartComposeRequest) -> dict[str, Any]:
+    overlays = compose_smart_overlays(
+        load_profile(),
+        mode=req.mode,
+        platform=req.platform,
+        has_webcam=req.has_webcam,
+        game=req.game,
+        clip_title=req.clip_title,
+    )
+    return {"overlays": overlays}
+
+
+@app.post("/api/branding/safe-zone-check")
+def safe_zone_check_ep(req: SafeZoneCheckRequest) -> dict[str, Any]:
+    chk = check_safe_zone(req.layer, req.platform)
+    fixed = clamp_layer_to_safe_zone(req.layer, req.platform) if req.auto_fix else req.layer
+    return {**chk, "layer": fixed}
+
+
+@app.get("/api/templates")
+def list_templates_ep() -> dict[str, Any]:
+    return {"templates": list_templates()}
+
+
+@app.post("/api/templates")
+def save_template_ep(tpl: dict[str, Any]) -> dict[str, Any]:
+    return {"template": save_template(tpl)}
+
+
+@app.post("/api/templates/{template_id}/duplicate")
+def duplicate_template_ep(template_id: str) -> dict[str, Any]:
+    dup = duplicate_template(template_id)
+    if not dup:
+        raise HTTPException(404, "Template not found")
+    return {"template": dup}
+
+
+@app.delete("/api/templates/{template_id}")
+def delete_template_ep(template_id: str) -> dict[str, Any]:
+    if not delete_template(template_id):
+        raise HTTPException(404, "Template not found")
+    return {"ok": True}
+
+
+@app.post("/api/assets/upload")
+async def upload_asset_ep(file: UploadFile = File(...)) -> dict[str, Any]:
+    ext = Path(file.filename or "asset.png").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        raise HTTPException(400, "Поддерживаются только PNG, JPG, WebP и GIF изображения")
+    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    fname = f"asset_{uuid.uuid4().hex[:10]}{ext}"
+    dest = ASSETS_DIR / fname
+    content = await file.read()
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(400, "Файл превышает лимит 15 МБ")
+    dest.write_bytes(content)
+    return {"ok": True, "path": str(dest), "filename": fname}
+
+
+@app.get("/api/autopilot/status")
+def autopilot_status_ep() -> dict[str, Any]:
+    return {
+        "paused": monitor_service.is_paused(),
+        "monitors": store.list_monitors(),
+        "processed_streams": store.list_processed_streams(),
+        "jobs": store.list_jobs()[:30],
+    }
+
+
+@app.post("/api/autopilot/pause")
+def autopilot_pause_ep() -> dict[str, Any]:
+    monitor_service.pause()
+    return {"ok": True, "paused": True}
+
+
+@app.post("/api/autopilot/resume")
+def autopilot_resume_ep() -> dict[str, Any]:
+    monitor_service.resume()
+    return {"ok": True, "paused": False}
+
+
+@app.get("/api/diagnostics")
+def diagnostics_ep() -> dict[str, Any]:
+    hw = get_system_status()
+    disk = shutil.disk_usage(str(DATA_DIR))
+    checks = {
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffprobe": bool(shutil.which("ffprobe")),
+        "yt_dlp": bool(shutil.which("yt-dlp")),
+        "cuda": bool(hw.gpu.cuda_devices > 0),
+        "nvenc": bool(hw.gpu.nvenc_h264),
+        "software_fallback_ready": bool(shutil.which("ffmpeg")),
+        "disk_free_gb": round(disk.free / (1024 ** 3), 2),
+        "disk_total_gb": round(disk.total / (1024 ** 3), 2),
+        "ram_available_gb": hw.ram_available_gb,
+        "vram_free_mb": hw.gpu.vram_free_mb,
+    }
+    return {"ok": checks["ffmpeg"] and checks["ffprobe"] and checks["yt_dlp"], "checks": checks, "hardware": hw.to_dict()}
+
+
+def _dir_size_mb(p: Path) -> float:
+    if not p.exists():
+        return 0.0
+    total = 0
+    for f in p.rglob("*"):
+        if f.is_file():
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+    return round(total / (1024 * 1024), 2)
+
+
+@app.get("/api/storage/stats")
+def storage_stats_ep() -> dict[str, Any]:
+    temp_bytes = 0
+    for w in EXPORTS_DIR.rglob(".work_*"):
+        if w.is_dir():
+            for f in w.rglob("*"):
+                if f.is_file():
+                    temp_bytes += f.stat().st_size
+    return {
+        "projects_mb": _dir_size_mb(PROJECTS_DIR),
+        "exports_mb": _dir_size_mb(EXPORTS_DIR),
+        "cache_mb": _dir_size_mb(CACHE_DIR),
+        "assets_mb": _dir_size_mb(ASSETS_DIR),
+        "temp_work_mb": round(temp_bytes / (1024 * 1024), 2),
+    }
+
+
+@app.post("/api/storage/cleanup")
+def storage_cleanup_ep() -> dict[str, Any]:
+    """Clean temporary render work folders and cache only. Never deletes user sources or exported MP4s."""
+    freed = 0
+    for w in list(EXPORTS_DIR.rglob(".work_*")):
+        if w.is_dir():
+            for f in w.rglob("*"):
+                if f.is_file():
+                    freed += f.stat().st_size
+            shutil.rmtree(w, ignore_errors=True)
+    for f in list(CACHE_DIR.glob("*")):
+        if f.is_file():
+            freed += f.stat().st_size
+            f.unlink(missing_ok=True)
+    return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 2)}
+
+
 @app.get("/api/media/file")
 def serve_media_file(path: str) -> FileResponse:
     p = Path(path).resolve()
-    allowed_roots = [PROJECTS_DIR.resolve(), EXPORTS_DIR.resolve()]
+    allowed_roots = [PROJECTS_DIR.resolve(), EXPORTS_DIR.resolve(), ASSETS_DIR.resolve()]
     if not any(str(p).startswith(str(r)) for r in allowed_roots) or not p.exists():
         raise HTTPException(403, "Access denied or file not found")
     return FileResponse(p)
 
 
-FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
+# --- VANTA 1.1 Unified Visual Studio Endpoints ---
+@app.get("/api/studio/catalog")
+def studio_catalog_ep() -> dict[str, Any]:
+    """Unified catalog for Layout Studio, Smart Captions, Social Banners, and Motion Studio."""
+    custom_stickers = []
+    stk_dir = ASSETS_DIR / "stickers"
+    if stk_dir.exists():
+        for f in sorted(stk_dir.iterdir()):
+            if f.is_file() and f.suffix.lower() in SUPPORTED_IMPORT_EXTS:
+                custom_stickers.append({"id": f"custom_{f.stem}", "name": f.name, "category": "custom", "asset_path": str(f)})
+    return {
+        "layouts": LAYOUT_CATALOG,
+        "custom_layouts": load_custom_layouts(),
+        "export_formats": list(EXPORT_FORMATS.values()),
+        "subtitle_styles": list_subtitle_presets(),
+        "banner_presets": list_banner_presets(),
+        "sticker_categories": STICKER_CATEGORIES,
+        "stickers": STICKER_CATALOG + custom_stickers,
+        "motion_effects": MOTION_EFFECTS,
+        "safe_zones": SAFE_ZONES,
+        "profile": load_profile(),
+    }
+
+
+@app.get("/api/studio/banners/preview/{preset_id}")
+def banner_preview_ep(preset_id: str, nick: str | None = None) -> Response:
+    prof = load_profile()
+    eff_nick = (nick or str(prof.get("twitch_nick") or "streamer")).lstrip("@") or "streamer"
+    data = render_banner_thumbnail_bytes(preset_id, nick=eff_nick)
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/api/studio/banners/rotating")
+def rotating_banners_ep(layout_id: str = "blur_backdrop", aspect: str = "9:16", clip_dur: float = 30.0) -> dict[str, Any]:
+    from ..video.banners import build_rotating_profile_banners
+
+    prof = load_profile()
+    items = build_rotating_profile_banners(prof, layout_id=layout_id, aspect=aspect, clip_dur=clip_dur)
+    return {"banners": items, "count": len(items)}
+
+
+@app.get("/api/studio/stickers/preview/{sticker_id}")
+def sticker_preview_ep(sticker_id: str) -> Response:
+    data = render_sticker_animated_webp_bytes(sticker_id, size=144, frames=10)
+    return Response(content=data, media_type="image/webp", headers={"Cache-Control": "public, max-age=600"})
+
+
+@app.post("/api/studio/stickers/upload")
+async def upload_sticker_ep(file: UploadFile = File(...)) -> dict[str, Any]:
+    ext = Path(file.filename or "sticker.png").suffix.lower()
+    if ext not in SUPPORTED_IMPORT_EXTS:
+        raise HTTPException(400, f"Неподдерживаемый формат: {ext}. Разрешены: {', '.join(sorted(SUPPORTED_IMPORT_EXTS))}")
+    stk_dir = ASSETS_DIR / "stickers"
+    stk_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = f"stk_{uuid.uuid4().hex[:8]}"
+    dst = stk_dir / f"{safe_stem}{ext}"
+    dst.write_bytes(await file.read())
+    return {"ok": True, "sticker": {"id": safe_stem, "name": file.filename or dst.name, "category": "custom", "asset_path": str(dst)}}
+
+
+@app.get("/api/studio/layouts")
+def list_studio_layouts_ep() -> dict[str, Any]:
+    return {"layouts": LAYOUT_CATALOG, "custom_layouts": load_custom_layouts(), "export_formats": list(EXPORT_FORMATS.values())}
+
+
+@app.post("/api/studio/layouts")
+def save_studio_layout_ep(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"ok": True, "layout": save_custom_layout(payload)}
+
+
+@app.delete("/api/studio/layouts/{layout_id}")
+def delete_studio_layout_ep(layout_id: str) -> dict[str, Any]:
+    return {"ok": delete_custom_layout(layout_id)}
+
+
+@app.post("/api/studio/director/plan")
+def studio_director_plan_ep(payload: dict[str, Any]) -> dict[str, Any]:
+    prof = load_profile()
+    mode = str(payload.get("mode") or "auto")
+    tpl_id = payload.get("template_id")
+    tpl = get_template(str(tpl_id)) if tpl_id else None
+    plan = build_director_plan(
+        moment=payload.get("moment") or {"game": payload.get("game", "auto"), "moment_category": payload.get("category", "humor")},
+        profile=prof,
+        has_webcam=bool(payload.get("has_webcam", False)),
+        mode=mode,
+        template=tpl,
+        aspect=payload.get("aspect"),
+        manual_overrides=payload.get("overrides"),
+    )
+    geom = compute_layout_geometry(
+        plan["layout_id"],
+        aspect=plan["aspect"],
+        split_ratio=plan.get("split_ratio"),
+        custom_regions=plan.get("custom_regions"),
+    )
+    return {"ok": True, "plan": plan, "geometry": geom}
+
+
+FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")

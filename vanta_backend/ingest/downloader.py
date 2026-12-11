@@ -114,14 +114,24 @@ def fetch_url_metadata(url: str) -> dict[str, Any]:
     }
 
 
-def download_twitch_chat(vod_url: str, out_json: Path, max_pages: int = 120) -> list[dict[str, Any]]:
-    """Download Twitch VOD chat comments via public GQL API (Clean Room)."""
-    if out_json.exists() and out_json.stat().st_size > 10:
-        return json.loads(out_json.read_text(encoding="utf-8"))
+def download_twitch_chat(
+    vod_url: str,
+    out_json: Path,
+    max_pages: int = 2500,
+    progress_cb: ProgressCb | None = None,
+) -> list[dict[str, Any]]:
+    """Download full Twitch VOD chat comments via public GQL API (Clean Room) with caching."""
+    done_marker = out_json.with_suffix(".done")
+    if out_json.exists() and out_json.stat().st_size > 2 and done_marker.exists():
+        try:
+            return json.loads(out_json.read_text(encoding="utf-8"))
+        except Exception:
+            pass
 
     m = re.search(r"twitch\.tv/videos/(\d+)", vod_url)
     if not m:
         out_json.write_text("[]", encoding="utf-8")
+        done_marker.write_text("ok", encoding="utf-8")
         return []
     video_id = m.group(1)
 
@@ -153,6 +163,8 @@ def download_twitch_chat(vod_url: str, out_json: Path, max_pages: int = 120) -> 
     """
     comments: list[dict[str, Any]] = []
     cursor: str | None = None
+    session = requests.Session()
+    retries_left = 3
     for page in range(max_pages):
         variables: dict[str, Any] = {"videoID": video_id}
         if cursor:
@@ -160,19 +172,23 @@ def download_twitch_chat(vod_url: str, out_json: Path, max_pages: int = 120) -> 
         else:
             variables["offset"] = 0
         try:
-            resp = requests.post(
+            resp = session.post(
                 TWITCH_GQL_URL,
                 headers=headers,
                 json={"query": query, "variables": variables},
                 timeout=15,
             )
             if resp.status_code != 200:
+                if retries_left > 0:
+                    retries_left -= 1
+                    continue
                 break
             payload = resp.json()
             comm = (((payload.get("data") or {}).get("video") or {}).get("comments")) or {}
             edges = comm.get("edges") or []
             if not edges:
                 break
+            retries_left = 3
             for edge in edges:
                 node = edge.get("node") or {}
                 frags = (node.get("message") or {}).get("fragments") or []
@@ -187,12 +203,19 @@ def download_twitch_chat(vod_url: str, out_json: Path, max_pages: int = 120) -> 
                     }
                 )
                 cursor = edge.get("cursor")
+            if progress_cb and page % 10 == 0:
+                last_off = comments[-1]["offset_sec"] if comments else 0.0
+                progress_cb(0.75, f"Загрузка чата Twitch: {len(comments)} сообщ. ({int(last_off)}с)")
             if not (comm.get("pageInfo") or {}).get("hasNextPage"):
                 break
         except Exception:
+            if retries_left > 0:
+                retries_left -= 1
+                continue
             break
 
     out_json.write_text(json.dumps(comments, ensure_ascii=False), encoding="utf-8")
+    done_marker.write_text("ok", encoding="utf-8")
     return comments
 
 
@@ -237,6 +260,8 @@ def ingest_source(
                 "yt-dlp",
                 "--no-playlist",
                 "--continue",
+                "--concurrent-fragments",
+                "4",
                 "--newline",
                 "-f",
                 fmt,
@@ -269,7 +294,7 @@ def ingest_source(
         if platform == "twitch":
             if progress_cb:
                 progress_cb(0.75, "Downloading Twitch chat...")
-            download_twitch_chat(source, chat_path)
+            download_twitch_chat(source, chat_path, progress_cb=progress_cb)
         else:
             if not chat_path.exists():
                 chat_path.write_text("[]", encoding="utf-8")

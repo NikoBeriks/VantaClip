@@ -51,6 +51,7 @@ class StreamMonitorService:
         self.on_new_vod = on_new_vod
         self.interval_sec = max(30, interval_sec)
         self._stop = threading.Event()
+        self._paused = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -63,7 +64,16 @@ class StreamMonitorService:
     def stop(self) -> None:
         self._stop.set()
 
-    def check_once(self) -> list[dict[str, Any]]:
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def check_once(self, force_reprocess: bool = False) -> list[dict[str, Any]]:
         results = []
         for m in self.store.list_monitors():
             if not m.get("enabled"):
@@ -74,15 +84,20 @@ class StreamMonitorService:
                 last_checked=time.time(),
                 status="online" if res.get("is_live") else ("ok" if res.get("ok") else "error"),
             )
-            if res.get("ok") and res.get("stream_id") and res["stream_id"] != m.get("last_stream_id"):
-                self.store.update_monitor(m["id"], last_stream_id=res["stream_id"])
+            sid = str(res.get("stream_id") or "")
+            already_done = self.store.is_stream_processed(sid) if sid else False
+            if res.get("ok") and sid and (force_reprocess or (sid != m.get("last_stream_id") and not already_done)):
+                self.store.update_monitor(m["id"], last_stream_id=sid)
                 if m.get("auto_process") and not res.get("is_live"):
+                    self.store.mark_stream_processed(sid, m["platform"], m["channel"], res["url"], res.get("title", ""))
                     self.on_new_vod(res["url"], m["platform"])
-            results.append({"channel": m["channel"], **res})
+            results.append({"channel": m["channel"], "already_processed": already_done, **res})
         return results
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval_sec):
+            if self._paused.is_set():
+                continue
             try:
                 self.check_once()
             except Exception:

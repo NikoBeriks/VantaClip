@@ -44,6 +44,8 @@ class GPUStatus:
     cuda_devices: int
     nvenc_h264: bool
     nvenc_hevc: bool
+    temperature_c: int = 0
+    utilization_pct: int = 0
 
 
 @dataclass
@@ -89,12 +91,12 @@ class SequentialGPUSession:
             _GPU_MODEL_LOCK.release()
 
 
-def _query_nvidia_smi() -> tuple[str, int, int, str] | None:
+def _query_nvidia_smi() -> tuple[str, int, int, str, int, int] | None:
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=name,memory.total,memory.free,driver_version",
+                "--query-gpu=name,memory.total,memory.free,driver_version,temperature.gpu,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
             stderr=subprocess.DEVNULL,
@@ -105,7 +107,9 @@ def _query_nvidia_smi() -> tuple[str, int, int, str] | None:
         if not out:
             return None
         parts = [p.strip() for p in out.splitlines()[0].split(",")]
-        return parts[0], int(parts[1]), int(parts[2]), parts[3]
+        temp = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        util = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
+        return parts[0], int(parts[1]), int(parts[2]), parts[3], temp, util
     except Exception:
         return None
 
@@ -147,6 +151,8 @@ def get_system_status() -> SystemStatus:
             cuda_devices=cuda_count,
             nvenc_h264=nvenc_h264,
             nvenc_hevc=nvenc_hevc,
+            temperature_c=smi[4],
+            utilization_pct=smi[5],
         )
     else:
         gpu = GPUStatus(

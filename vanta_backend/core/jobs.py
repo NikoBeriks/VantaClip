@@ -94,6 +94,33 @@ class JobStore:
                     last_checked REAL DEFAULT 0,
                     status TEXT DEFAULT 'idle'
                 );
+
+                CREATE TABLE IF NOT EXISTS agent_messages (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    trace_json TEXT DEFAULT '[]',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS processed_streams (
+                    stream_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT DEFAULT '',
+                    processed_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS clip_feedback (
+                    id TEXT PRIMARY KEY,
+                    clip_id TEXT NOT NULL,
+                    project_id TEXT,
+                    rating INTEGER NOT NULL,
+                    features_json TEXT DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
                 """
             )
 
@@ -228,7 +255,7 @@ class JobStore:
 
     def list_clips(self, project_id: str) -> list[dict[str, Any]]:
         with _DB_LOCK, _connect(self.db_path) as conn:
-            rows = conn.execute("SELECT * FROM clips WHERE project_id = ? ORDER BY score DESC", (project_id,)).fetchall()
+            rows = conn.execute("SELECT * FROM clips WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -236,6 +263,101 @@ class JobStore:
                 d["timeline"] = json.loads(d.pop("timeline_json", "{}") or "{}")
                 out.append(d)
             return out
+
+    def list_all_clips(self, limit: int = 120) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute(
+                """SELECT c.*, p.title AS project_title, p.game_hint AS project_game
+                   FROM clips c LEFT JOIN projects p ON p.id = c.project_id
+                   ORDER BY c.created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["reasons"] = json.loads(d.pop("reasons_json", "[]") or "[]")
+                d["timeline"] = json.loads(d.pop("timeline_json", "{}") or "{}")
+                out.append(d)
+            return out
+
+    def delete_clip(self, clip_id: str) -> bool:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            cur = conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+            return cur.rowcount > 0
+
+    def is_stream_processed(self, stream_id: str) -> bool:
+        if not stream_id:
+            return False
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            row = conn.execute("SELECT 1 FROM processed_streams WHERE stream_id = ?", (stream_id,)).fetchone()
+            return row is not None
+
+    def mark_stream_processed(self, stream_id: str, platform: str, channel: str, url: str, title: str = "") -> None:
+        if not stream_id:
+            return
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO processed_streams (stream_id, platform, channel, url, title, processed_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (stream_id, platform, channel, url, title, time.time()),
+            )
+
+    def list_processed_streams(self, limit: int = 50) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM processed_streams ORDER BY processed_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            ]
+
+    def save_clip_feedback(
+        self,
+        clip_id: str,
+        rating: int,
+        project_id: str | None = None,
+        features: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Persist streamer Like (+1) or Dislike (-1) feedback for preference learning."""
+        r_val = 1 if int(rating) >= 0 else -1
+        fid = f"fb_{clip_id}"
+        now = time.time()
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO clip_feedback (id, clip_id, project_id, rating, features_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (fid, clip_id, project_id or "", r_val, json.dumps(features or {}, ensure_ascii=False), now),
+            )
+        return {"id": fid, "clip_id": clip_id, "rating": r_val, "features": features or {}, "created_at": now}
+
+    def list_clip_feedback(self, limit: int = 200) -> list[dict[str, Any]]:
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM clip_feedback ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["features"] = json.loads(d.pop("features_json", "{}") or "{}")
+                out.append(d)
+            return out
+
+    def get_preference_weights(self) -> dict[str, float]:
+        """Compute normalized streamer preference weights from Like/Dislike history."""
+        rows = self.list_clip_feedback(limit=200)
+        if not rows:
+            return {}
+        sums: dict[str, float] = {}
+        counts: dict[str, int] = {}
+        for row in rows:
+            sign = 1.0 if int(row.get("rating", 1)) > 0 else -1.0
+            feats = row.get("features") or {}
+            for k, v in feats.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                sums[k] = sums.get(k, 0.0) + sign * fv
+                counts[k] = counts.get(k, 0) + 1
+        return {k: round(max(-1.0, min(1.0, sums[k] / max(1, counts[k]))), 4) for k in sums}
 
     def add_monitor(self, platform: str, channel: str, auto_process: bool = True) -> dict[str, Any]:
         mid = uuid.uuid4().hex[:10]
@@ -259,3 +381,32 @@ class JobStore:
     def delete_monitor(self, monitor_id: str) -> None:
         with _DB_LOCK, _connect(self.db_path) as conn:
             conn.execute("DELETE FROM monitors WHERE id = ?", (monitor_id,))
+
+    def add_agent_message(self, project_id: str | None, role: str, content: str, trace: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        mid = uuid.uuid4().hex[:12]
+        now = time.time()
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO agent_messages (id, project_id, role, content, trace_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (mid, project_id or "global", role, content, json.dumps(trace or [], ensure_ascii=False), now),
+            )
+        return {"id": mid, "project_id": project_id or "global", "role": role, "content": content, "trace": trace or [], "created_at": now}
+
+    def list_agent_messages(self, project_id: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
+        pid = project_id or "global"
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_messages WHERE project_id = ? ORDER BY created_at ASC LIMIT ?",
+                (pid, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["trace"] = json.loads(d.pop("trace_json", "[]") or "[]")
+                out.append(d)
+            return out
+
+    def clear_agent_messages(self, project_id: str | None = None) -> None:
+        pid = project_id or "global"
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute("DELETE FROM agent_messages WHERE project_id = ?", (pid,))

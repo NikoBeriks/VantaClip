@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import socket
+import sys
 import threading
 import time
 import webbrowser
@@ -11,7 +13,17 @@ import webbrowser
 import uvicorn
 
 from vanta_backend.api.server import app
-from vanta_backend.config import APP_NAME, ensure_dirs
+from vanta_backend.config import APP_NAME, LOGS_DIR, ensure_dirs
+
+
+def _ensure_stdio() -> None:
+    """Prevent uvicorn/logging crashes when launched via pythonw.exe (where stdout/stderr are None)."""
+    ensure_dirs()
+    log_path = LOGS_DIR / "desktop_runtime.log"
+    if sys.stdout is None:
+        sys.stdout = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
 
 
 def _find_free_port(preferred: int = 8765) -> int:
@@ -29,15 +41,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0, help="Port to bind")
     args = parser.parse_args()
 
-    ensure_dirs()
+    _ensure_stdio()
     port = args.port or _find_free_port(8765)
     url = f"http://127.0.0.1:{port}"
 
     if args.headless:
-        uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
         return
 
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False))
     srv_thread = threading.Thread(target=server.run, daemon=True, name="vanta-uvicorn")
     srv_thread.start()
     time.sleep(1.0)

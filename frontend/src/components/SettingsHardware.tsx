@@ -5,20 +5,50 @@ import { HardwareStatus } from '../types'
 export function SettingsHardware() {
   const [hw, setHw] = useState<HardwareStatus | null>(null)
   const [settings, setSettings] = useState<any>({})
+  const [providers, setProviders] = useState<Record<string, any>>({})
+  const [models, setModels] = useState<string[]>([])
   const [configured, setConfigured] = useState<Record<string, boolean>>({})
   const [secretsInput, setSecretsInput] = useState<Record<string, string>>({})
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [msg, setMsg] = useState('')
+  const [testing, setTesting] = useState(false)
+  const [diag, setDiag] = useState<any>(null)
+  const [storage, setStorage] = useState<any>(null)
+  const [quota, setQuota] = useState<any>(null)
+  const [cleanupMsg, setCleanupMsg] = useState('')
+
+  const loadDiagnostics = () => {
+    api.diagnostics().then(setDiag).catch(() => {})
+    api.storageStats().then(setStorage).catch(() => {})
+    api.aiQuota().then(setQuota).catch(() => {})
+  }
+
+  useEffect(() => {
+    loadDiagnostics()
+  }, [])
 
   const load = async () => {
     const [h, s] = await Promise.all([api.hardware(), api.settings()])
     setHw(h)
     setSettings(s.settings || {})
+    setProviders(s.providers || {})
     setConfigured(s.secrets_configured || {})
   }
 
   useEffect(() => {
     load()
   }, [])
+
+  const onProviderChange = (prov: string) => {
+    const def = providers[prov]
+    setSettings({
+      ...settings,
+      ai_provider: prov,
+      ai_model: def?.default_model || settings.ai_model,
+      ai_base_url: def?.base_url || settings.ai_base_url,
+    })
+    setTestResult(null)
+  }
 
   const saveAll = async () => {
     await api.saveSettings(settings)
@@ -31,68 +61,148 @@ export function SettingsHardware() {
       setConfigured(r.secrets_configured || {})
       setSecretsInput({})
     }
-    setMsg('Настройки и ключи (DPAPI) сохранены')
+    setMsg('Настройки и ключи (Windows DPAPI) сохранены')
+  }
+
+  const testConnection = async () => {
+    setTesting(true)
+    setTestResult(null)
+    try {
+      await saveAll()
+      const r = await api.testProvider({
+        mode: settings.ai_mode,
+        provider: settings.ai_provider,
+        model: settings.ai_model,
+        base_url: settings.ai_base_url,
+      })
+      setTestResult({ ok: Boolean(r.ok), message: r.message })
+      if (r.models?.length) setModels(r.models)
+    } catch (e: any) {
+      setTestResult({ ok: false, message: e?.message || 'Ошибка проверки' })
+    } finally {
+      setTesting(false)
+    }
   }
 
   return (
     <div className="grid-2">
       <div className="card">
-        <h3>Аппаратная оптимизация и телеметрия</h3>
+        <h3>Аппаратная оптимизация (GTX 1660 SUPER / 16 GB RAM)</h3>
         {hw && (
-          <div className="mono" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="sub-card mono" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div>ОС: {hw.os} ({hw.cpu_cores_physical}P / {hw.cpu_cores_logical}L CPU)</div>
             <div>RAM: {hw.ram_available_gb} GB свободно из {hw.ram_total_gb} GB ({hw.ram_used_percent}%)</div>
             <div>GPU: {hw.gpu.name} (Driver {hw.gpu.driver_version})</div>
-            <div>VRAM: {hw.gpu.vram_free_mb} MB свободно из {hw.gpu.vram_total_mb} MB</div>
-            <div>CUDA Devices: {hw.gpu.cuda_devices} | NVENC H.264: {String(hw.gpu.nvenc_h264)} | HEVC: {String(hw.gpu.nvenc_hevc)}</div>
+            <div>
+              VRAM: {hw.gpu.vram_free_mb} MB свободно из {hw.gpu.vram_total_mb} MB
+              {hw.gpu.temperature_c ? ` · Temp: ${hw.gpu.temperature_c}°C · Load: ${hw.gpu.utilization_pct}%` : ''}
+            </div>
+            <div>CUDA: {hw.gpu.cuda_devices} | NVENC H.264: {String(hw.gpu.nvenc_h264)} | HEVC: {String(hw.gpu.nvenc_hevc)}</div>
           </div>
         )}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
           <label>
-            Модель Whisper (RU):
+            Модель Whisper (русская речь):
             <select style={{ width: '100%', marginTop: 4 }} value={settings.whisper_model || 'medium'} onChange={(e) => setSettings({ ...settings, whisper_model: e.target.value })}>
               <option value="medium">medium (оптимально для 6 GB VRAM)</option>
-              <option value="large-v3-turbo">large-v3-turbo</option>
-              <option value="small">small (быстро / CPU)</option>
+              <option value="large-v3-turbo">large-v3-turbo (максимальное качество)</option>
+              <option value="small">small (максимальная скорость)</option>
               <option value="auto">auto</option>
             </select>
           </label>
-          <label><input type="checkbox" checked={Boolean(settings.use_cuda)} onChange={(e) => setSettings({ ...settings, use_cuda: e.target.checked })} /> Использовать CUDA (последовательная загрузка)</label>
-          <label><input type="checkbox" checked={Boolean(settings.use_nvenc)} onChange={(e) => setSettings({ ...settings, use_nvenc: e.target.checked })} /> Аппаратное кодирование NVENC</label>
+          <label><input type="checkbox" checked={Boolean(settings.use_cuda)} onChange={(e) => setSettings({ ...settings, use_cuda: e.target.checked })} /> CUDA ускорение (последовательная выгрузка VRAM)</label>
+          <label><input type="checkbox" checked={Boolean(settings.use_nvenc)} onChange={(e) => setSettings({ ...settings, use_nvenc: e.target.checked })} /> Аппаратный рендер NVENC (H.264)</label>
         </div>
       </div>
 
       <div className="card">
-        <h3>Провайдеры ИИ и ключи (Windows DPAPI)</h3>
+        <h3>Провайдер ИИ, модели и API-ключи (DPAPI)</h3>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="grid-2">
+            <label>
+              Режим ИИ:
+              <select style={{ width: '100%', marginTop: 4 }} value={settings.ai_mode || 'hybrid'} onChange={(e) => setSettings({ ...settings, ai_mode: e.target.value })}>
+                <option value="local">Локальный (без облака)</option>
+                <option value="hybrid">Гибридный (Whisper GPU + LLM)</option>
+                <option value="cloud">Облачный API</option>
+              </select>
+            </label>
+            <label>
+              Провайдер:
+              <select style={{ width: '100%', marginTop: 4 }} value={settings.ai_provider || 'gemini'} onChange={(e) => onProviderChange(e.target.value)}>
+                <option value="ollama">Ollama (Локальный)</option>
+                <option value="lmstudio">LM Studio (Локальный)</option>
+                <option value="gemini">Google Gemini API</option>
+                <option value="openai">OpenAI API</option>
+                <option value="anthropic">Anthropic Claude API</option>
+                <option value="openrouter">OpenRouter API</option>
+                <option value="custom">Custom OpenAI-compatible</option>
+              </select>
+            </label>
+          </div>
+
           <label>
-            Режим работы ИИ:
-            <select style={{ width: '100%', marginTop: 4 }} value={settings.ai_mode || 'hybrid'} onChange={(e) => setSettings({ ...settings, ai_mode: e.target.value })}>
-              <option value="local">Локальный (без платных API)</option>
-              <option value="hybrid">Гибридный (локальный Whisper + опциональный LLM)</option>
-              <option value="cloud">Облачный</option>
-            </select>
+            Модель:
+            <input
+              list="vanta-models"
+              style={{ width: '100%', marginTop: 4 }}
+              value={settings.ai_model || ''}
+              onChange={(e) => setSettings({ ...settings, ai_model: e.target.value })}
+            />
+            <datalist id="vanta-models">
+              {models.map((m) => <option key={m} value={m} />)}
+            </datalist>
           </label>
-          <label>
-            Провайдер LLM:
-            <select style={{ width: '100%', marginTop: 4 }} value={settings.ai_provider || 'ollama'} onChange={(e) => setSettings({ ...settings, ai_provider: e.target.value })}>
-              <option value="ollama">Ollama (Local)</option>
-              <option value="lmstudio">LM Studio (Local)</option>
-              <option value="gemini">Google AI Studio / Gemini</option>
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="openrouter">OpenRouter</option>
-              <option value="custom">Custom OpenAI-compatible API</option>
-            </select>
-          </label>
-          <label>
-            Модель LLM:
-            <input style={{ width: '100%', marginTop: 4 }} value={settings.ai_model || ''} onChange={(e) => setSettings({ ...settings, ai_model: e.target.value })} />
-          </label>
+
           <label>
             Base URL:
             <input style={{ width: '100%', marginTop: 4 }} value={settings.ai_base_url || ''} onChange={(e) => setSettings({ ...settings, ai_base_url: e.target.value })} />
           </label>
+
+          <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <button className="secondary" disabled={testing} onClick={testConnection}>
+              {testing ? 'Проверка...' : 'Проверить подключение API'}
+            </button>
+            <button
+              className="secondary"
+              disabled={testing}
+              onClick={async () => {
+                setTesting(true)
+                try {
+                  await saveAll()
+                  const r = await api.selectBestFreeModel({ provider: settings.ai_provider })
+                  if (r.models?.length) setModels(r.models)
+                  if (r.recommended_model) {
+                    setSettings({ ...settings, ai_model: r.recommended_model })
+                    setTestResult({ ok: true, message: `Рекомендуемая бесплатная модель: ${r.recommended_model}` })
+                  } else {
+                    setTestResult({ ok: false, message: r.error || 'Бесплатные модели не найдены' })
+                  }
+                } catch (e: any) {
+                  setTestResult({ ok: false, message: e?.message || 'Ошибка подбора модели' })
+                } finally {
+                  setTesting(false)
+                }
+              }}
+            >
+              Подобрать бесплатную модель
+            </button>
+            {testResult && (
+              <span className={`badge ${testResult.ok ? 'ok' : 'err'}`}>{testResult.message}</span>
+            )}
+          </div>
+          {quota && (
+            <div className="sub-card mono" style={{ fontSize: 12 }}>
+              Бесплатный кэш ИИ: <strong>{quota.cache_entries || 0}</strong> ответов ·{' '}
+              {Object.keys(quota.providers || {}).length
+                ? Object.entries(quota.providers).map(([p, info]: [string, any]) => (
+                    <span key={p} style={{ marginRight: 10 }}>
+                      {p}: {info.requests_today} запр./день{info.is_exhausted ? ' (квота исчерпана)' : ''}
+                    </span>
+                  ))
+                : 'облачных запросов сегодня: 0 (бюджет платных API: $0)'}
+            </div>
+          )}
 
           <hr style={{ borderColor: 'var(--border)', width: '100%' }} />
           {[
@@ -108,15 +218,60 @@ export function SettingsHardware() {
               <input
                 type="password"
                 style={{ width: '100%', marginTop: 4 }}
-                placeholder="Введите новый ключ для обновления..."
+                placeholder="Введите ключ (шифруется локально)..."
                 value={secretsInput[k] || ''}
                 onChange={(e) => setSecretsInput({ ...secretsInput, [k]: e.target.value })}
               />
             </label>
           ))}
 
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={settings.free_only !== false}
+              onChange={(e) => setSettings({ ...settings, free_only: e.target.checked })}
+            />
+            Режим Free Only (только локальные модели + опциональный Gemini Free API, без платных трат)
+          </label>
+
           <button className="primary" onClick={saveAll}>Сохранить настройки</button>
           {msg && <span style={{ color: 'var(--ok)' }}>{msg}</span>}
+        </div>
+      </div>
+
+      {/* Diagnostics & Safe Cache Cleanup */}
+      <div className="card" style={{ marginTop: 16 }}>
+        <h3>Диагностика зависимостей и управление кэшем</h3>
+        {diag?.checks && (
+          <div className="row" style={{ flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+            <span className={`badge ${diag.checks.ffmpeg ? 'ok' : ''}`}>FFmpeg: {diag.checks.ffmpeg ? 'OK' : 'Нет'}</span>
+            <span className={`badge ${diag.checks.ffprobe ? 'ok' : ''}`}>FFprobe: {diag.checks.ffprobe ? 'OK' : 'Нет'}</span>
+            <span className={`badge ${diag.checks.yt_dlp ? 'ok' : ''}`}>yt-dlp: {diag.checks.yt_dlp ? 'OK' : 'Нет'}</span>
+            <span className={`badge ${diag.checks.cuda ? 'ok' : ''}`}>CUDA Whisper: {diag.checks.cuda ? 'OK' : 'CPU режим'}</span>
+            <span className={`badge ${diag.checks.nvenc ? 'ok' : ''}`}>NVENC H.264: {diag.checks.nvenc ? 'OK' : 'Программный x264'}</span>
+            <span className="badge">Свободно на диске: {diag.checks.disk_free_gb} ГБ</span>
+          </div>
+        )}
+        {storage && (
+          <div className="row" style={{ flexWrap: 'wrap', gap: 14, fontSize: 12, color: 'var(--muted)', marginBottom: 12 }}>
+            <span>Проекты (исходники): <strong style={{ color: 'var(--platinum)' }}>{storage.projects_mb} МБ</strong></span>
+            <span>Готовые клипы: <strong style={{ color: 'var(--platinum)' }}>{storage.exports_mb} МБ</strong></span>
+            <span>Временные файлы/кэш: <strong style={{ color: 'var(--platinum)' }}>{(storage.temp_work_mb + storage.cache_mb).toFixed(1)} МБ</strong></span>
+          </div>
+        )}
+        <div className="row">
+          <button
+            className="secondary"
+            onClick={async () => {
+              const r = await api.storageCleanup()
+              setCleanupMsg(`Очищено ${r.freed_mb} МБ временных файлов. Исходники и готовые клипы сохранены.`)
+              loadDiagnostics()
+            }}
+          >
+            Очистить временные файлы и кэш
+          </button>
+          <button className="secondary" onClick={loadDiagnostics}>Повторить диагностику</button>
+          {cleanupMsg && <span style={{ color: 'var(--ok)', fontSize: 12 }}>{cleanupMsg}</span>}
         </div>
       </div>
     </div>

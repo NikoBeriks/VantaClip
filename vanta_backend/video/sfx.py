@@ -32,7 +32,6 @@ def ensure_sfx_pack() -> dict[str, Path]:
         rng = np.random.default_rng(42)
         noise = rng.normal(0, 0.35, len(t))
         env = np.sin(np.pi * t / 0.28) ** 1.5
-        # Simple lowpass smoothing for soft air whoosh
         kernel = np.ones(18) / 18.0
         soft = np.convolve(noise, kernel, mode="same") * env
         _write_wav(whoosh, soft, sr)
@@ -53,5 +52,22 @@ def ensure_sfx_pack() -> dict[str, Path]:
         sig = np.sin(2 * np.pi * freq * t) * np.exp(-t * 9.5) * 0.65
         _write_wav(impact, sig, sr)
     pack["impact"] = impact
+
+    riser = SFX_DIR / "riser.wav"
+    if not riser.exists():
+        t = np.linspace(0, 0.55, int(sr * 0.55), endpoint=False)
+        freq = 180.0 + 950.0 * (t / 0.55) ** 2
+        phase = 2 * np.pi * np.cumsum(freq) / sr
+        env = (t / 0.55) ** 1.4 * np.exp(-np.maximum(0.0, t - 0.48) * 35.0)
+        sig = np.sin(phase) * env * 0.35
+        _write_wav(riser, sig, sr)
+    pack["riser"] = riser
+
+    ding = SFX_DIR / "ding.wav"
+    if not ding.exists():
+        t = np.linspace(0, 0.40, int(sr * 0.40), endpoint=False)
+        sig = (np.sin(2 * np.pi * 1046.5 * t) * 0.4 + np.sin(2 * np.pi * 1568.0 * t) * 0.25) * np.exp(-t * 8.5)
+        _write_wav(ding, sig, sr)
+    pack["ding"] = ding
 
     return pack

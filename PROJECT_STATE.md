@@ -1,41 +1,37 @@
-# VANTA Clips — Состояние проекта (PROJECT_STATE.md)
+# VANTA Clips 1.0 Personal — Состояние проекта (PROJECT_STATE.md)
 
-**Последнее обновление:** 2026-12-11
-**Текущий этап:** Проектирование и разработка MVP -> Production-Ready Desktop App
-**Целевая ОС / Железо:** Windows 11 x64 | NVIDIA GTX 1660 SUPER (6 GB VRAM) | 16 GB RAM
+**Последнее обновление:** 2026-12-11 (Релиз 1.0 Personal завершён и принят)
+**Формат продукта:** Полноценное нативное десктопное приложение Windows для личного повседневного использования стримером — автоматическое превращение записей Twitch в готовые вертикальные клипы для TikTok, YouTube Shorts и Reels.
+**Целевая ОС / Железо:** Windows 11 x64 | NVIDIA GeForce GTX 1660 SUPER (6 GB VRAM) | 16 GB RAM
 
-## 1. Выполнено
-- [x] **Craft Anything v0.7.0**: скачан официальный `craft-anything-0.7.0-windows-x64-portable.zip` (и `.msi`), проверена SHA256 (`f42ee5bd9b52049579d666de43592305c8a1978a7155a8ea653c0d745f038bf8`), установлен в `C:\Users\Рахим\AppData\Local\Programs\Craft Anything\craft-anything-0.7.0-windows-x64-portable`.
-- [x] **Интеграция с Antigravity MCP**: создана резервная копия `mcp_config.json.backup_20261211_vanta`, обновлён `C:\Users\Рахим\.gemini\config\mcp_config.json`, `craft-anything-cli doctor` подтвердил `registration:antigravity: ok` и `mcp:self-test: ok`.
-- [x] **Исследование конкурентов (Clean Room)**: изучены 8 платформ (`opus.pro`, `streamgen.cc`, `chatclipthat.com`, `eklipse.gg`, `streamladder.com`, `kyroclip.com`, `clipfarm.tv`, `capcut.com`), составлена `FEATURE_MATRIX.md`.
-- [x] **Аудит открытых репозиториев**:
-  - `sharkyclips` (MIT) — выбран как совместимый ориентир по архитектуре (Python FastAPI + React/Vite + WebView2 + chunked `faster-whisper` + NVENC).
-  - `LocalClip` (AGPL-3.0) — отклонён из-за несовместимой лицензии AGPL-3.0 и тяжёлой зависимости от Docker/Postgres.
-  - `TwitchDownloader` (MIT) — эталонная реализация Twitch GQL/chat.
-  - `yt-dlp` (Unlicense), `faster-whisper` (MIT), `FFmpeg` (GPLv3 CLI subprocess) — подтверждены и доступны в системе.
-
-## 2. Архитектура VANTA Clips
-- **Desktop Shell:** Python `pywebview` (Microsoft Edge WebView2) + системный трей (`pystray`) + единый локальный HTTP/WebSocket сервер (`FastAPI` + `uvicorn` на `127.0.0.1`).
-- **Frontend:** React 19 + TypeScript + Vite (собранный в `frontend/dist` и раздаваемый FastAPI), тёмная студийная тема:
-  - Вкладка **Import & Queue** (Twitch / YouTube / Kick / локальные файлы, пакетная очередь, восстановление задач из SQLite/JSON state).
-  - Вкладка **Analyzer & Moments** (тепловая карта, поиск по запросу, специализированный анализ Minecraft & CS2, VANTA Score 0–100, предпросмотр).
-  - Вкладка **Multi-Track Studio** (многодорожечный таймлайн: Video, Facecam/Overlay, Audio, Captions, SFX/Zoom; Undo/Redo; кадрирование 9:16 / 16:9 / 1:1; Split/Full/Blur шаблоны; удаление пауз; экспорт NVENC).
-  - Вкладка **AI Agent** (чат-интерфейс + автономный цикл `Analyze → Plan → Edit → Verify → Fix`, управление всеми инструментами приложения).
-  - Вкладка **Live Monitor & Telegram** (отслеживание стримов Twitch/Kick/YouTube, авто-клипинг, отправка в Telegram).
-  - Вкладка **Settings & Hardware** (провайдеры ИИ: Local Ollama / LM Studio / Gemini / OpenAI / Anthropic / OpenRouter / Custom OpenAI-compatible; безопасное хранение ключей через Windows Credential Manager / DPAPI; мониторинг RAM/VRAM).
-- **Backend (`vanta_backend/`):**
-  - `core/hardware.py`: детектор GTX 1660 SUPER (6 GB VRAM), последовательная загрузка моделей (сначала Whisper CUDA `int8_float16`, выгрузка, затем FaceTrack/Vision или LLM), контроль RAM/VRAM.
-  - `core/jobs.py`: персистентная очередь задач (SQLite `vanta.db`) с чекпоинтами каждого этапа для восстановления после сбоев.
-  - `core/secrets.py`: шифрование API-ключей через Windows DPAPI (`CryptProtectData` через `ctypes`, без сохранения в открытом виде в коде/логах).
-  - `ingest/downloader.py`: `yt-dlp` (Twitch/YouTube/Kick + локальный импорт) + Twitch GQL чат-загрузчик (JSON с таймкодами и эмоциями).
-  - `ai/transcriber.py`: 10-минутные чанки `faster-whisper` (CUDA `int8_float16`, `language="ru"`, `word_timestamps=True`, `vad_filter=True`) + кэширование каждого чанка.
-  - `ai/analyzer.py`: мультисигнальный анализ (смысл, юмор, диалоги, эмоции, чат, семантический/текстовый поиск, детектор контекста **Minecraft** и **CS2**, оценка завершённости ситуации и VANTA Score 0–100).
-  - `ai/agent.py`: автономный ИИ-агент (режимы: `local`, `hybrid`, `cloud`; провайдеры: Ollama, LM Studio, Gemini, OpenAI, Anthropic, OpenRouter, Custom) с tool-calling ко всем подсистемам.
-  - `video/face_tracker.py`: OpenCV YuNet / Haar Face Tracking + плавное сглаживание камеры (EMA).
-  - `video/subtitles.py`: генератор ASS-субтитров с пословной подсветкой (karaoke/active-word highlight), безопасными зонами (safe zones) и поддержкой кириллицы.
-  - `video/renderer.py`: FFmpeg NVENC (`h264_nvenc` / `hevc_nvenc`) с точным сохранением цветового пространства (`bt709`, `yuv420p` без искажения каналов), авто-зумами, удалением пауз, SFX и экспортом 9:16, 16:9, 1:1.
-  - `services/monitor.py` & `services/telegram_bot.py`: фоновый мониторинг стримов и отправка уведомлений/готовых MP4 в Telegram.
-
-## 3. Известные риски и ограничения
-- При одновременной работе Whisper (`large-v3-turbo` / `medium`) и локального LLM в 6 GB VRAM модели должны загружаться **строго последовательно** с `gc.collect()` и очисткой CUDA-кэша между этапами.
-- Тестовый Twitch VOD `https://www.twitch.tv/videos/2953980180` может быть длинным — обработка должна идти чанками без загрузки всего видео в RAM.
+## Итоги разработки VANTA Clips 1.0 Personal (Final Intelligence & Automation)
+- **10-этапный мультимодальный движок VANTA Moment Intelligence v2 (`vanta_backend/ai/moment_intelligence.py`, `analyzer.py`)**:
+  1. Распознавание речи (кэшированный CUDA Faster Whisper `medium`, RU) + **Silero VAD ONNX** + **5-минутная скользящая медиана громкости + MAD** (из `auto-video-editor`, MIT).
+  2. Настоящая обученная нейросеть **YAMNet ONNX** (`bragigmbh/yamnet-onnx`, Apache-2.0, 521 класс AudioSet: смех, крик/вздох, взрыв, выстрелы, аплодисменты) с честным резервом `spectral_heuristic` (никогда не выдаётся за YAMNet).
+  3. Комедийные паттерны из `streamclip-ai` (MIT), адаптированные под RU+EN: `repetition_score`, `exclamation_score`, `wordless_laughter_energy` (громкие окна без слов сразу после речи).
+  4. Детекция наличия вебкамеры на уровне стрима через **MediaPipe Tasks `FaceDetector`** (`blaze_face_short_range.tflite`, Apache-2.0) — корректная работа стримов без вебкамеры (0 ложных лиц, автоматический режим `blur` с сохранением HUD).
+  5. Улучшенный **RapidOCR (PP-OCRv4)** по 3 зонам HUD (CS2 killfeed / Minecraft чат-смерти / центр) с фильтрацией статичных виджетов стримера + OpenCV HSV-индикаторы (красный экран смерти Minecraft, красная рамка киллфида CS2) + **PySceneDetect**.
+  6. Контекст ДО (`-15 с`) и ПОСЛЕ (`+10 с`) события для понимания завязки и развязки шутки.
+  7. Строгий режим **Free Only** (`providers.py`): нулевой бюджет платных API, реальное получение моделей Google AI Studio и OpenRouter (проверка `pricing == 0` + `:free`), кэширование ответов (`llm_cache.json`), учёт квот (`llm_quota.json`, `/api/ai/quota`), кнопка автоподбора лучшей бесплатной модели (`/api/ai/select-best-free`), остановка без незаметного переключения при исчерпании квоты (HTTP 429).
+  8. Парный турнир финалистов (`run_pairwise_tournament`, A/B-чередование против смещения позиции) + персонализация по оценкам 👍/👎.
+  9. Дедупликация по времени/тексту, выравнивание границ по VAD + сценам + предложениям, `auto_count` и индивидуальный `edit_plan`.
+  10. Пост-рендер контроль качества (`verify_clip_quality`) и безопасное добавление фоновой музыки только при явном подтверждении прав (`music_rights_confirmed=True`).
+- **Встроенный ИИ-монтажёр (`vanta_backend/ai/agent.py`, `providers.py`)**:
+  - Выполняет реальные операции по текстовым командам: поиск смешных моментов / крипера / разговоров с тиммейтами, «сделай клип динамичнее», «добавь мой ник Twitch», «сделай субтитры крупнее», «убери начало клипа», «добавь смешное приближение», «убери лишние звуковые эффекты», «сделай другой вариант монтажа».
+  - Реальное получение списка моделей для Google AI Studio (Gemini), OpenAI, Anthropic, OpenRouter, Ollama, LM Studio и Custom API. Без имитации недоступных моделей (включая честное уведомление при отсутствии Gemini Neon в официальном API). Полностью локальный режим и защита от траты платных кредитов без согласия.
+- **VANTA Branding Studio, Профиль стримера и Шаблоны (`vanta_backend/core/branding.py`, `vanta_backend/video/overlays.py`)**:
+  - Персональный профиль стримера (`twitch_nick`, `twitch_url`, `tiktok_nick`, `youtube_channel`, `telegram_channel`, загрузка PNG-логотипа, цвета, шрифт, стиль, безопасная зона, формат экспорта) с сохранением между запусками и автоподстановкой `{twitch}` без повторного ввода.
+  - Интерактивный WYSIWYG визуальный редактор слоёв поверх видео: перетаскивание мышью, привязка к центру и краям, шрифты, цвета, прозрачность, обводка, тень, свечение, скруглённый фон, межбуквенный интервал, выравнивание, поворот, порядок слоёв, дублирование, удаление, PNG с прозрачностью, **0 обязательных водяных знаков VANTA**.
+  - 13 анимаций текста (`fade_in`, `fade_out`, `slide_right/left/up/down`, `scale`, `pulse`, `typewriter`, `bounce`, `glow`, `platinum_shimmer`, `dynamic_switch`) и 5 режимов показа (`full`, `start_only`, `end_only`, `custom`, `periodic`).
+  - Безопасные зоны TikTok, YouTube Shorts и Instagram Reels с предупреждением и 1-клик автоперемещением в безопасную область.
+  - Полный CRUD пользовательских шаблонов (`VANTA Obsidian`, `Minecraft Funny Moments`, `CS2 Highlights`, `TikTok Default`, `Twitch Branding`, `Minimal` + пользовательские).
+- **Улучшенный видеопайплайн (`vanta_backend/video/renderer.py`, `subtitles.py`)**:
+  - Нормализация громкости (`loudnorm -14 LUFS`), подавление фонового шума (`afftdn`), регулировка громкости, вырезание ненужных фрагментов (`cut_ranges`), масштабирование субтитров (`subtitle_scale`), сохранение HUD Minecraft/CS2 без вебкамеры, ускоренный быстрый поиск `-ss` перед `-i`.
+- **Autopilot и диагностика (`vanta_backend/services/monitor.py`, `api/server.py`)**:
+  - Пауза/возобновление Autopilot, пауза/отмена/возобновление задач в очереди, история `processed_streams` (исключает повторную обработку завершённых стримов), диагностика зависимостей и безопасная очистка только временных файлов/кэша.
+- **Финальный интерфейс VANTA Obsidian (`frontend/`)**:
+  - Все 9 разделов на русском языке: Главная, ИИ-монтажёр, Трансляции, Мои клипы, Редактор, Оформление, Шаблоны, Автоматизация, Настройки.
+- **Нативное десктопное приложение Windows (`dist/`)**:
+  - `dist/VANTA-Clips-Portable-win64/VANTA-Clips.exe` (нативный GUI-лаунчер с собственной иконкой без консольного окна).
+  - `dist/VANTA-Clips-Setup.exe` (графический установщик Windows с ярлыками на Рабочем столе и в меню Пуск, деинсталлятором и сохранением пользовательских данных при обновлении).
+  - `dist/VANTA-Clips-Portable-win64.zip` (портативная версия с SHA256).

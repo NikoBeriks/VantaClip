@@ -13,3 +13,7 @@ pywebview>=6.0.0
 pystray>=0.19.5
 pydantic>=2.10.0
 pytest>=8.0.0
+
+scenedetect>=0.7.0
+rapidocr-onnxruntime>=1.2.0
+mediapipe>=1.0.0
