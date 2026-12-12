@@ -143,6 +143,8 @@ def load_settings() -> dict[str, Any]:
             except Exception:
                 pass
         cfg["free_only"] = True
+        if (DATA_DIR / ".qa-copy").is_file():
+            cfg["telegram_auto_send"] = False
         return cfg
 
 
@@ -412,6 +414,7 @@ def _enqueue_from_monitor(url: str, platform: str) -> None:
     _EXECUTOR.submit(_run_pipeline_job, job["id"], None, None, True)
 
 
+QA_COPY = (DATA_DIR / ".qa-copy").is_file()
 monitor_service = StreamMonitorService(store, _enqueue_from_monitor, interval_sec=load_settings().get("monitor_interval_sec", 120))
 
 @asynccontextmanager
@@ -428,7 +431,7 @@ async def _lifespan(_app: FastAPI):
     recoverable = store.mark_interrupted_on_startup()
     for j in recoverable:
         if j["status"] == "queued":
-            if j["kind"] in ("restore", "clipmaster_auto"):
+            if QA_COPY or j["kind"] in ("restore", "clipmaster_auto"):
                 store.update_job(j["id"], status="interrupted", message="Подтвердите возобновление после перезапуска")
             elif j["kind"].startswith("mcp:"):
                 if runtime:
@@ -437,7 +440,7 @@ async def _lifespan(_app: FastAPI):
                 _EXECUTOR.submit(_run_pipeline_job, j["id"], None, None, True)
             else:
                 runtime.legacy_queue.append(j["id"])
-    if not runtime or runtime.persistent:
+    if not QA_COPY and (not runtime or runtime.persistent):
         monitor_service.start()
     try:
         yield

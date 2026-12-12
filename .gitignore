@@ -14,3 +14,4 @@ dist/
 vanta_data_dev/
 hybrid/target/
 bin/vanta-stream-worker.exe
+vanta_data_dev_140/

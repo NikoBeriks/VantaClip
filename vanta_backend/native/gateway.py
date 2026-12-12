@@ -67,7 +67,8 @@ class Gateway:
                 ticket = secrets.token_urlsafe(32)
                 self.tickets[ticket] = now + 30
                 self.desktop[msg["session"]] = self.last
-                self.api.monitor_service.start()
+                if not getattr(self.api,"QA_COPY",False):
+                    self.api.monitor_service.start()
                 while self.legacy_queue:
                     jid = self.legacy_queue.pop(0)
                     if self.api.store.get_job(jid)["status"] == "queued":

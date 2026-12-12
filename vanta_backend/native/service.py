@@ -49,8 +49,11 @@ def _load_or_init_client_tokens(path: Path) -> dict[str, str]:
                     val = data.get(cid)
                     if isinstance(val, str) and len(val) >= 32:
                         tokens[cid] = val
-    except Exception:
-        tokens = {}
+    except Exception as exc:
+        # Never overwrite an unreadable vault after moving to another account.
+        raise RuntimeError("client_tokens_unreadable") from exc
+    if path.exists() and not tokens:
+        raise RuntimeError("client_tokens_invalid")
     changed = False
     for cid in KNOWN_CLIENTS:
         if cid not in tokens:
