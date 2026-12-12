@@ -14,7 +14,7 @@ from ..core.jobs import _connect
 from ..video.subtitles import SUBTITLE_PRESETS
 
 ROOT = Path(__file__).resolve().parents[1] / "vanta-clipmaster"
-TRUST = "93a361042e9cba123f867e8c29e7f34b3e0c7bc3842074af219907fbd1b5283b"
+TRUST = "029ebd09e10b74673c4b348ea95441806118a81f2f6dc5dea4d4336e4b5d9538"
 FULL = dict(x=0, y=0, w=1, h=1)
 WEBCAM_LAYOUTS = frozenset({"top_cam", "bottom_cam", "circle_cam", "fixed_split", "dual_cam"})
 SFX_STYLES = ("whoosh", "pop", "impact", "riser", "ding")
@@ -117,7 +117,7 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
     lo = sel["start_ms"]
     hi = min(length, desktop_end_ms or lo + sel["seconds"] * 1000)
     require(lo < hi, "source_range_conflict")
-    window = dict(start=lo/1000, seconds=(hi-lo)/1000, offset=0, limit=50)
+    window = dict(start=lo/1000, seconds=(hi-lo)/1000, offset=0, limit=192)
     records, missing, truncated, speech_bounds = [], [], [], []
 
     def record(kind, a, b, text, confidence):
@@ -128,7 +128,7 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
         else:
             truncated.append(kind)
 
-    for name, kind, limit in [("get_transcript", "asr", 32), ("get_audio_events", "audio", 8),
+    for name, kind, limit in [("get_transcript", "asr", 192), ("get_audio_events", "audio", 8),
                               ("get_visual_events", "frame", 8), ("get_chat_events", "chat", 6)]:
         try:
             page = media.evidence(p, name, window)
@@ -152,8 +152,10 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
             else:
                 record(kind, row["start"], row["end"], row.get("text") or row.get("label"),
                        row.get("confidence", 0))
-    moments = [clean(media.pick(m, "start end game title moment_category")) for m in p["moments"]
+    moments = [clean(media.pick(m, "start end game title moment_category categories reason confidence director beats")) for m in p["moments"]
                if m["start"]*1000 < hi and m["end"]*1000 > lo][:8]
+    from ..ai.moment_semantics import preference_profile
+    preferences = preference_profile(service.store.list_clip_feedback())
     features = {}
     if sel["comedy"] and sel["operation"] != "qc":
         features["comedy"] = "humor requested"
@@ -192,7 +194,7 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
     packet = dict(skill=skill(features), selection=sel, speech_bounds=speech_bounds,
                   fixes_used=previous.get("fixes_used", 0), source_id=p["id"], source_duration_ms=length,
                   revision=editing.version(c) if c else 0, window_ms=[lo, hi], source_stamp=stamp,
-                  game=clean(p.get("game_hint")), candidates=moments, evidence=records,
+                  game=clean(p.get("game_hint")), candidates=moments, preferences=preferences, evidence=records,
                   missing=missing, truncated=sorted(set(truncated)), capabilities=caps,
                   profile_stamp=digest(editing.profile()) if brand else None)
     packet["snapshot"] = digest(packet)
@@ -208,7 +210,7 @@ def validate(packet, proposal):
     require(packet["snapshot"] == proposal["snapshot"] and packet["selection"] == proposal["selection"],
             "stale_snapshot")
     plan = deepcopy(proposal["clip_plan"])
-    require(len(json.dumps(plan, allow_nan=False)) <= 120000, "plan_too_large")
+    require(len(json.dumps(plan, ensure_ascii=False, allow_nan=False).encode()) <= 180000, "plan_too_large")
     schema = packet["skill"]["schema"]
     require(Draft202012Validator(schema).is_valid(plan), "invalid_clip_schema")
     sel, caps = packet["selection"], packet["capabilities"]
@@ -342,7 +344,14 @@ def validate(packet, proposal):
 
 def read(service, request):
     sel, proposal = request["selection"], request["proposal"]
+    ranking = request.get("ranking")
     require(not (sel and proposal))
+    if ranking is not None:
+        from ..ai.clipmaster import rank
+        require(sel and not proposal, "selection_required")
+        packet = context(service, sel)
+        require(packet["snapshot"] == ranking["snapshot"], "stale_snapshot")
+        return rank(packet, {"candidates": ranking["candidates"]})
     if proposal:
         return validate(context(service, proposal["selection"]), proposal)
     return context(service, sel) if sel else skill()

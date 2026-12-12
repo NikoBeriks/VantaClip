@@ -224,7 +224,7 @@ def evidence(p, name, a):
     if name in ("find_moments", "get_moment", "get_moment_context", "compare_moments"):
         require(moments, "unavailable", "No ranked candidates. Check analyze_stream result")
         rows = [dict(moment_index=i, **pick(m, "title start end score game text reasons score_breakdown "
-                    "modality_scores explanation visual timeline_events moment_category edit_plan"))
+                    "modality_scores explanation visual timeline_events moment_category edit_plan categories axes axis_evidence evidence beats confidence director reason analysis_version"))
                 for i, m in enumerate(moments)]
         if name == "find_moments":
             q = (a["query"] or "").casefold()

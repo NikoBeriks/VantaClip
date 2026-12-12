@@ -145,7 +145,7 @@ class Selection(Model):
     clip_id: Id | None = None
     operation: Literal["discover", "plan", "qc"] = "plan"
     start_ms: Annotated[int, Field(ge=0, le=604800000)] = 0
-    seconds: Annotated[int, Field(ge=1, le=120)] = 60
+    seconds: Annotated[int, Field(ge=1, le=300)] = 60
     aspect: Literal["9:16", "16:9", "1:1"] = "9:16"
     comedy: bool = True
     captions: bool = True
@@ -161,7 +161,13 @@ class Proposal(Model):
     clip_plan: dict
 
 
+class SkillRanking(Model):
+    snapshot: Digest
+    candidates: list[dict] = Field(max_length=8)
+
+
 class SkillRead(Model):
+    ranking: SkillRanking | None = None
     selection: Selection | None = None
     proposal: Proposal | None = None
 
@@ -188,7 +194,7 @@ frames = dict(times=Annotated[list[Sec], Field(min_length=1, max_length=9)])
 moment = dict(**project, moment_index=Index)
 compare = dict(**project, indices=Annotated[list[Index], Field(min_length=2, max_length=8)])
 register("get_app_status get_server_info", "Backend version, negotiated protocol and session state.")
-register("list_capabilities", "Tool grants and limits. clipmaster={} reads full Skill, selection reads context, proposal validates without writing.",
+register("list_capabilities", "Tool grants and limits. clipmaster={} reads full Skill, selection reads context, selection+ranking scores evidence, proposal validates without writing.",
          clipmaster=(SkillRead | None, None))
 register("get_resource_usage", "Current RAM and GPU telemetry.")
 register("list_projects", "Page through project summaries.", **page)

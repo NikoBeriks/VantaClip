@@ -130,6 +130,7 @@ class AutoStreamRequest(Model):
     max_candidates: Annotated[int, Field(ge=3, le=16)] = 10
     consent_cloud_text: bool = False
     consent_cloud_media: bool = False
+    include_audio: bool = False
     enable_captions: bool = True
     enable_sfx: bool = True
     enable_brand: bool = True
@@ -212,6 +213,8 @@ def schedule_auto(svc, job_id):
             cp["clipmaster_result"] = result
             count = len(result["clips"])
             message = ("Готово" if body.auto_render else "Планы созданы") + f" · {count} · {result['ai_mode']}"
+            if not count and result.get("empty_reason"):
+                message += " · " + result["empty_reason"]
             if result["errors"]:
                 message += " · " + ", ".join(result["errors"])
             store.update_job(job_id,status="completed",stage="done",progress=1,message=message,checkpoint=cp)

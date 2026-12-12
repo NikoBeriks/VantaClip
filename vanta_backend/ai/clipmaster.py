@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import Field, ValidationError
 
-from . import providers
+from . import providers, moment_semantics as semantics
 from ..core.jobs import _connect
 from ..core.secrets import _dpapi_encrypt, _dpapi_decrypt
 from ..native import clipmaster as cm, media
@@ -53,6 +53,8 @@ class Candidate(Model):
     standalone: Score
     boundaries: Score | None
     evidence_quality: Score
+    categories: list[Key] = Field(default_factory=list, max_length=5)
+    scores: list[Score | None] | None = Field(default=None, min_length=14, max_length=14)
 
 
 class Ranking(Model):
@@ -66,10 +68,29 @@ def rank(packet, raw):
         require(len(set(c.evidence_ids)) == len(c.evidence_ids) and all(k in lookup for k in c.evidence_ids), "HLT-03")
         ev = [lookup[k] for k in c.evidence_ids]
         item = c.model_dump()
+        require(all(k in semantics.CATEGORIES for k in c.categories), "unknown_category")
+        require(bool(c.categories) == bool(c.scores), "incomplete_scores")
         item.update(start=min(e["source_in_ms"] for e in ev), end=max(e["source_out_ms"] for e in ev),
-                    score=sum(v or 0 for k, v in item.items() if k not in ("reason", "evidence_ids")))
+                    score=sum(v or 0 for v in (c.meaning, c.surprise, c.reaction, c.standalone, c.boundaries, c.evidence_quality)))
         if min(c.meaning, c.standalone, c.evidence_quality) < 2 or not any(e["kind"] in ("asr","frame") for e in ev):
             rejected.append(dict(item, rule="HLT-02"))
+        elif c.scores:
+            facts = [dict(id=e["id"], text=e["observation"], kind="visual" if e["kind"] == "frame" else e["kind"],
+                          start=e["source_in_ms"]/1000, end=e["source_out_ms"]/1000)
+                     for e in sorted(ev, key=lambda e: e["source_in_ms"])]
+            seed = dict(start=item["start"]/1000, end=item["end"]/1000, text=" ".join(e["text"] for e in facts),
+                        categories=[], axes={}, beats={}, evidence=facts, priority=0, local_reject=None,
+                        context=dict(sampled=bool(packet["truncated"])))
+            proposal = dict(categories=c.categories, scores=c.scores, refs=c.evidence_ids[:6],
+                            reason=c.reason, title=c.reason, reject=False)
+            if len(c.evidence_ids) > 6:
+                proposal["refs"] = [e["id"] for e in semantics._sample(facts, 6)]
+            enriched, error = semantics.finalize(seed, proposal, packet.get("preferences", {}))
+            if error:
+                rejected.append(dict(item, rule="HLT-02", reject_reason=error))
+            else:
+                item.update({k: enriched[k] for k in ("axes", "score", "director", "confidence", "axis_evidence")})
+                ranked.append(item)
         else:
             ranked.append(item)
     accepted = []
@@ -204,7 +225,8 @@ def messages(packet, chosen, limit, media_caps=None):
         if chosen
         else "Analyze dialogue, humor, sarcasm, provocation, emotional reactions, webcam expressions (if images attached), "
         "audio tone (if audio attached), and game context. Rank only compelling moments. Return candidates=[] for routine "
-        "gameplay or insufficient evidence. Use the six 0–4 axes HLT-02. Unknown optional scores are null. Cite exact IDs."
+        "gameplay or insufficient evidence. Include legacy six scores AND categories and scores in HLT-07 order. "
+        "Unknown optional scores are null. Cite 2..6 exact IDs including setup and ending."
     )
     trusted = dict(task=task, response_schema=schema, skill=store["instructions"], modules=store["modules"],
                    capabilities=packet["capabilities"], selection=packet["selection"],
@@ -224,7 +246,7 @@ class RetryLater(RuntimeError):
     pass
 
 
-def rank_batch(client, prompt, sheet, limit, cp, persist, cancel, notify):
+def rank_batch(client, prompt, sheet, limit, cp, persist, cancel, notify, audio=None):
     """Persist reservations before dispatch. Invalid JSON must never poison the provider cache."""
     from ..core.jobs import check_cancelled
     from ..core.secrets import _dpapi_encrypt, _dpapi_decrypt
@@ -233,8 +255,10 @@ def rank_batch(client, prompt, sheet, limit, cp, persist, cancel, notify):
     from .clipmaster_pipeline import _parse_json_object
     model = client.cfg.model
     provider_name = client.cfg.provider
-    key = cm.digest([cm.TRUST,provider_name,model,prompt,sheet])
-    path = media.local(CACHE_DIR / ("rank_"+key+".dpapi"))
+    from .moment_semantics import valid_evaluation
+    expected = {c["cand_id"]: c for c in json.loads(prompt[-1]["content"])["candidates"]}
+    key = cm.digest([cm.TRUST,provider_name,model,prompt,sheet,audio])
+    path = media.local(CACHE_DIR / ("rank2_"+key[:2]+".dpapi"))
     if path.exists():
         try:
             cached = json.loads(_dpapi_decrypt(path.read_bytes()))
@@ -242,7 +266,7 @@ def rank_batch(client, prompt, sheet, limit, cp, persist, cancel, notify):
                 return {"content":cached["content"]}
         except (ValueError,OSError,RuntimeError):
             pass
-    require(sum(len(m["content"].encode()) for m in prompt)+4096+(2048 if sheet else 0)<=limit,"context_limit")
+    require(sum(len(m["content"].encode()) for m in prompt)+6144+(2048 if sheet else 0)+1024*len(audio or [])<=limit,"context_limit")
     while cp.get("requests",0)<3:
         check_cancelled(cancel)
         delay = cp.get("retry_at",0)-time.time()
@@ -255,16 +279,14 @@ def rank_batch(client, prompt, sheet, limit, cp, persist, cancel, notify):
         cp["requests"] = cp.get("requests",0)+1
         persist()
         try:
-            response = client.chat(prompt,temperature=.15,max_tokens=3072,images_b64=[sheet] if sheet else None,
+            response = client.chat(prompt,temperature=.15,max_tokens=5120,audio_clips=audio or None,images_b64=[sheet] if sheet else None,
                                    use_cache=False,json_mode=True)
             data = _parse_json_object(response["content"])
             rows = data.get("evaluations") if isinstance(data,dict) else None
-            expected = {c["cand_id"] for c in json.loads(prompt[-1]["content"])["candidates"]}
-            if (not isinstance(rows,list) or len(rows)!=len(expected) or
-                any(not isinstance(r,dict) or not isinstance(r.get("cand_id"),str) or
-                    any(type(r.get(k)) is not int or not 0<=r[k]<=4 for k in
-                        ("meaning","surprise","reaction","standalone","boundaries","evidence_quality")) for r in rows)
-                or {r["cand_id"] for r in rows}!=expected):
+            if (not isinstance(rows, list) or len(rows) != len(expected) or
+                    any(not isinstance(r, dict) or type(r.get("cand_id")) is not str
+                        or r["cand_id"] not in expected or not valid_evaluation(expected[r["cand_id"]], r)
+                        for r in rows) or {r["cand_id"] for r in rows} != set(expected)):
                 raise ValueError("invalid_json")
             atomic(path,_dpapi_encrypt(json.dumps(dict(key=key,content=response["content"])).encode()))
             return response
