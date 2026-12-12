@@ -290,7 +290,7 @@ def _build_banners_ffmpeg_plan(
 
         mode = str(b_eff.get("timing_mode", "full"))
         t0 = max(0.0, float(b_eff.get("start_sec", 0.0)))
-        dur = max(0.5, float(b_eff.get("duration_sec", clip_dur)))
+        dur = max(0.01 if b_eff.get("exact_interval") else 0.5, float(b_eff.get("duration_sec", clip_dur)))
         if mode == "start_only":
             t1 = min(clip_dur, t0 + dur)
         elif mode == "end_only":
@@ -350,6 +350,21 @@ def _build_banners_ffmpeg_plan(
     return input_args, chains, cur, inp_idx, boxes_out
 
 
+def _assemble_segments(source: Path, segments: list[dict], dest: Path) -> None:
+    """Seek each range independently. Never decode the gaps in a long VOD."""
+    inputs, filters, labels = [], [], []
+    for i, span in enumerate(segments):
+        length = span["end"] - span["start"]
+        inputs.extend(["-threads", "1", "-ss", f"{span['start']:.6f}", "-t", f"{length:.6f}", "-i", str(source)])
+        filters.extend([f"[{i}:v]setpts=PTS-STARTPTS[v{i}]", f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]"])
+        labels.append(f"[v{i}][a{i}]")
+    filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=1[v][a]")
+    subprocess.run(["ffmpeg", "-nostdin", "-n", *inputs, "-filter_complex", ";".join(filters),
+                    "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+                    "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dest)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+
+
 def render_clip(
     video_path: Path,
     transcript: dict[str, Any],
@@ -395,6 +410,11 @@ def render_clip(
     enable_dynamic_composition: bool = False,
     composition_segments: list[dict[str, Any]] | None = None,
     rotate_banners: bool = False,
+    source_segments: list[dict] | None = None,
+    game_crop: dict | None = None,
+    caption_bottom: float | None = None,
+    caption_highlight: str | None = None,
+    cues: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Render a clip to MP4 using NVENC (GTX 1660 SUPER) or CPU with bt709 color & Visual QC 2.0."""
     if template and template in STYLE_TEMPLATES:
@@ -417,11 +437,25 @@ def render_clip(
 
     work_dir = out_mp4.parent / f".work_{out_mp4.stem}"
     work_dir.mkdir(parents=True, exist_ok=True)
+    if source_segments:
+        assembled = work_dir / "trimmed.mp4"
+        _assemble_segments(video_path, source_segments, assembled)
+        video_path = assembled
 
     # Real webcam detection (MediaPipe BlazeFace + liveness check) + Adaptive Smart Framing
     face_info = detect_face_track(video_path, start_sec, end_sec, sample_fps=1.2)
     framing_plan = analyze_scene_framing(video_path, start_sec, end_sec, game_hint=game_hint, face_info=face_info)
     has_real_cam = bool(face_info.get("is_real_webcam")) or (cam1_crop is not None)
+    if source_segments:
+        if layout in ("circle_cam", "top_cam", "bottom_cam", "fixed_split", "dual_cam") and not has_real_cam:
+            raise ValueError("Camera crop required for this layout")
+        if layout == "dual_cam" and not (cam2_crop or face_info.get("cam2_crop")):
+            raise ValueError("Second camera crop required")
+        for region in custom_regions or []:
+            if region["id"] == "cam1" and not has_real_cam:
+                raise ValueError("Camera crop required")
+            if region["id"] == "cam2" and not (cam2_crop or face_info.get("cam2_crop")):
+                raise ValueError("Second camera crop required")
     resolved_layout = (
         layout
         if force_layout
@@ -432,11 +466,15 @@ def render_clip(
         if game_zoom is not None
         else (float(framing_plan.get("recommended_zoom", 1.0)) if resolved_layout in ("blur_backdrop", "fit_16_9") else 1.0)
     )
-    clean_roi = framing_plan.get("clean_game_roi") if trim_stream_borders else None
+    clean_roi = game_crop or (framing_plan.get("clean_game_roi") if trim_stream_borders else None)
 
     # VANTA 1.1.2 Intelligent Intra-Clip Composition Switching (dialogue wide <-> combat fullscreen/zoom)
     dyn_comp_info: dict[str, Any] = {"enabled": False, "segments": []}
-    if composition_segments and len(composition_segments) >= 2:
+    if composition_segments and len(composition_segments) == 1 and source_segments:
+        resolved_layout = composition_segments[0]["layout"]
+        eff_game_zoom = composition_segments[0]["game_zoom"]
+        framing_plan["focus_cx_norm"] = composition_segments[0]["focus_cx_norm"]
+    elif composition_segments and len(composition_segments) >= 2:
         dyn_comp_info = {"enabled": True, "segments": composition_segments, "reason": "explicit_segments"}
     elif (enable_dynamic_composition or (str(layout).lower() == "auto" and not force_layout)) and not has_real_cam and aspect == "9:16":
         dyn_comp_info = analyze_intra_clip_segments(
@@ -467,7 +505,9 @@ def render_clip(
         keep_ranges = _subtract_cuts(keep_ranges, cut_ranges)
 
         trimmed_src = work_dir / "trimmed.mp4"
-        if len(keep_ranges) <= 1:
+        if source_segments:
+            trimmed_src = video_path
+        elif len(keep_ranges) <= 1:
             r0, r1 = keep_ranges[0]
             subprocess.run(
                 [
@@ -574,6 +614,7 @@ def render_clip(
                 preset=subtitle_preset,
                 font_scale=cur_sub_scale,
                 safe_bottom_ratio=float(sz_cfg["bottom"]),
+                position_bottom=caption_bottom,
                 layout_id=cur_layout,
                 custom_segments=custom_subtitles,
                 game_zoom=eff_game_zoom,
@@ -586,11 +627,13 @@ def render_clip(
                 width=target_w,
                 height=target_h,
                 keep_ranges=keep_ranges if (cur_remove_silence or cut_ranges) else None,
+                highlight_color=caption_highlight,
                 preset=subtitle_preset,
                 censor_profanity=censor_profanity,
                 custom_segments=custom_subtitles,
                 font_scale=cur_sub_scale,
                 safe_bottom_ratio=float(sz_cfg["bottom"]),
+                position_bottom=caption_bottom,
                 layout_id=cur_layout,
                 game_zoom=eff_game_zoom,
             )
@@ -640,6 +683,13 @@ def render_clip(
             sfx_input_idx = next_input_idx
             next_input_idx += 1
 
+        cue_inputs = []
+        if cues:
+            pack = ensure_sfx_pack()
+            for cue in cues:
+                cmd.extend(["-i", str(pack[cue["style"]])])
+                cue_inputs.append((next_input_idx, int(round(1000 * cue["at"]))))
+                next_input_idx += 1
         use_music = bool(music_rights_confirmed and music_path and Path(music_path).exists())
         music_input_idx = None
         if use_music and music_path:
@@ -725,6 +775,9 @@ def render_clip(
 
         audio_mix_labels: list[str] = ["[aprep]"]
         fc_parts.append(f"[0:a]{a_prep}[aprep]")
+        for idx, delay in cue_inputs:
+            fc_parts.append(f"[{idx}:a]volume=0.18,adelay={delay}:all=1[cue{idx}]")
+            audio_mix_labels.append(f"[cue{idx}]")
         if use_sfx and sfx_input_idx is not None:
             fc_parts.append(f"[{sfx_input_idx}:a]volume=0.18,adelay=120|120[sfx]")
             audio_mix_labels.append("[sfx]")
@@ -808,6 +861,7 @@ def render_clip(
             "denoise_audio": denoise_audio,
             "banners_rendered": len(cur_banners),
             "banner_boxes": bnr_boxes,
+            "layer_boxes": layer_boxes,
             "stickers_rendered": len(stickers or []),
             "overlays_rendered": len(resolved_overlays),
             "face_found": bool(face_info.get("is_real_webcam")),

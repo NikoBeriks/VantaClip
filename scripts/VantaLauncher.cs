@@ -53,7 +53,7 @@ namespace VantaClipsLauncher
                 var psi = new ProcessStartInfo
                 {
                     FileName = pyConsole,
-                    Arguments = "-c \"import fastapi, uvicorn, httpx, PIL\"",
+                    Arguments = "-c \"import fastapi, uvicorn, httpx, PIL, python_multipart; from mcp.server import MCPServer\"",
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };

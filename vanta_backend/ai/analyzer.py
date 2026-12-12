@@ -238,6 +238,7 @@ def analyze_moments(
     preference_weights: dict[str, float] | None = None,
     free_only: bool = True,
     engine_mode: str = "v3",  # legacy_9factor | v1_spectral | v2 | v3 (Moment Intelligence V3 + AI Director 2.0)
+    event_sink: list | None = None,
 ) -> dict[str, Any]:
     """VANTA Moment Intelligence v2 — 10-Stage Unified Multimodal Highlight Pipeline:
     1) Speech (Faster Whisper) + Silero VAD ONNX + Rolling-Median MAD Audio Baseline
@@ -761,6 +762,8 @@ def analyze_moments(
             }
         )
 
+    if event_sink is not None:
+        event_sink.extend(e.to_dict() for e in timeline.events if e.modality != "speech")
     return {
         "moments": selected,
         "heatmap": heatmap,

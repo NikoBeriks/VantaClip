@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from functools import wraps
 import shutil
 import threading
 import time
@@ -13,7 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from ..native import bridge, gateway
+from ..native.contract import Fault
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -85,7 +88,40 @@ ensure_dirs()
 store = JobStore()
 secrets = SecretStore()
 _SETTINGS_LOCK = threading.Lock()
-_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vanta-worker")
+
+
+class SharedWorker(ThreadPoolExecutor):
+    def __init__(self):
+        super().__init__(max_workers=1, thread_name_prefix="vanta-worker")
+        self.pending = set()
+        self.guard = threading.Lock()
+
+    def submit(self, fn, /, *args, **kwargs):
+        task = super().submit(fn, *args, **kwargs)
+        with self.guard:
+            self.pending.add(task)
+        task.add_done_callback(self.finished)
+        return task
+
+    def finished(self, task):
+        with self.guard:
+            self.pending.discard(task)
+
+    def busy(self):
+        with self.guard:
+            return bool(self.pending)
+
+
+_EXECUTOR = SharedWorker()
+
+
+def serialized(fn):
+    @wraps(fn)
+    def execute(*args, **kwargs):
+        if threading.current_thread().name.startswith("vanta-worker"):
+            return fn(*args, **kwargs)
+        return _EXECUTOR.submit(fn, *args, **kwargs).result()
+    return execute
 
 
 def load_settings() -> dict[str, Any]:
@@ -344,17 +380,40 @@ monitor_service = StreamMonitorService(store, _enqueue_from_monitor, interval_se
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    runtime = getattr(_app.state, "gateway", None)
+    idle = None
+    if runtime:
+        bridge.publish(runtime.port, runtime.key)
+        idle = asyncio.create_task(runtime.idle())
     recoverable = store.mark_interrupted_on_startup()
     for j in recoverable:
         if j["status"] == "queued":
-            _EXECUTOR.submit(_run_pipeline_job, j["id"], None, None, True)
-    monitor_service.start()
-    yield
-    monitor_service.stop()
+            if j["kind"].startswith("mcp:"):
+                if runtime:
+                    _EXECUTOR.submit(runtime.service.queue.run, j["id"])
+            elif not runtime or runtime.persistent:
+                _EXECUTOR.submit(_run_pipeline_job, j["id"], None, None, True)
+            else:
+                runtime.legacy_queue.append(j["id"])
+    if not runtime or runtime.persistent:
+        monitor_service.start()
+    try:
+        yield
+    finally:
+        if idle:
+            idle.cancel()
+        monitor_service.stop()
 
 
 app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=_lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+gateway.install(app)
+
+
+def native_control(action, jid):
+    try:
+        return {"ok": True, "job": app.state.gateway.service.queue.control(action, jid)}
+    except Fault as exc:
+        raise HTTPException(409, exc.code) from None
 
 
 class ImportRequest(BaseModel):
@@ -587,6 +646,8 @@ def list_jobs_ep() -> dict[str, Any]:
 @app.post("/api/jobs/{job_id}/resume")
 def resume_job_ep(job_id: str) -> dict[str, Any]:
     job = store.get_job(job_id)
+    if job and job["kind"].startswith("mcp:"):
+        return native_control("resume_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
     store.update_job(job_id, status="queued", error=None, message="Возобновление задачи...")
@@ -597,6 +658,8 @@ def resume_job_ep(job_id: str) -> dict[str, Any]:
 @app.post("/api/jobs/{job_id}/pause")
 def pause_job_ep(job_id: str) -> dict[str, Any]:
     job = store.get_job(job_id)
+    if job and job["kind"].startswith("mcp:"):
+        return native_control("pause_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
     store.update_job(job_id, status="paused", message="Задача на паузе")
@@ -606,6 +669,8 @@ def pause_job_ep(job_id: str) -> dict[str, Any]:
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job_ep(job_id: str) -> dict[str, Any]:
     job = store.get_job(job_id)
+    if job and job["kind"].startswith("mcp:"):
+        return native_control("cancel_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
     store.update_job(job_id, status="cancelled", message="Задача отменена пользователем")
@@ -647,6 +712,7 @@ def search_project_ep(project_id: str, req: SearchRequest) -> dict[str, Any]:
 
 
 @app.post("/api/projects/{project_id}/analyze")
+@serialized
 def reanalyze_project_ep(project_id: str, req: AnalyzeRequest | None = None) -> dict[str, Any]:
     proj = store.get_project(project_id)
     if not proj or not proj.get("transcript_path"):
@@ -718,6 +784,9 @@ def intelligence_status_ep() -> dict[str, Any]:
 
 @app.post("/api/clips")
 def save_clip_ep(req: ClipSaveRequest) -> dict[str, Any]:
+    existing = store.get_clip(req.clip_id) if req.clip_id else None
+    if any(k.startswith("native_") for k in req.timeline) or existing and existing["timeline"].get("native_version"):
+        raise HTTPException(409, "Versioned clip: duplicate in Studio or use MCP")
     clip = store.save_clip(
         project_id=req.project_id,
         clip_id=req.clip_id,
@@ -733,8 +802,11 @@ def save_clip_ep(req: ClipSaveRequest) -> dict[str, Any]:
 
 
 @app.post("/api/clips/{clip_id}/render")
+@serialized
 def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     clip = store.get_clip(clip_id)
+    if clip and clip["timeline"].get("native_version"):
+        raise HTTPException(409, "Versioned clip: use MCP render_clip")
     if not clip:
         raise HTTPException(404, "Clip not found")
     proj = store.get_project(clip["project_id"])
@@ -844,6 +916,7 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
 
 
 @app.get("/api/clips/{clip_id}/qc")
+@serialized
 def clip_qc_ep(clip_id: str) -> dict[str, Any]:
     clip = store.get_clip(clip_id)
     if not clip or not clip.get("export_path"):
@@ -852,6 +925,7 @@ def clip_qc_ep(clip_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/projects/{project_id}/batch-render")
+@serialized
 def batch_render_ep(project_id: str, req: BatchRenderRequest) -> dict[str, Any]:
     proj = store.get_project(project_id)
     if not proj or not proj.get("video_path"):
@@ -951,6 +1025,7 @@ def send_clip_telegram_ep(clip_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/agent/run")
+@serialized
 def run_agent_ep(req: AgentRequest) -> dict[str, Any]:
     settings = load_settings()
     agent = VantaAgent(store=store, llm_cfg=_build_llm_cfg(settings), settings=settings)
@@ -1142,6 +1217,7 @@ def storage_stats_ep() -> dict[str, Any]:
 
 
 @app.post("/api/storage/cleanup")
+@serialized
 def storage_cleanup_ep() -> dict[str, Any]:
     """Clean temporary render work folders and cache only. Never deletes user sources or exported MP4s."""
     freed = 0
@@ -1162,7 +1238,9 @@ def storage_cleanup_ep() -> dict[str, Any]:
 def serve_media_file(path: str) -> FileResponse:
     p = Path(path).resolve()
     allowed_roots = [PROJECTS_DIR.resolve(), EXPORTS_DIR.resolve(), ASSETS_DIR.resolve()]
-    if not any(str(p).startswith(str(r)) for r in allowed_roots) or not p.exists():
+    if not any(p.is_relative_to(r) for r in allowed_roots) or not p.is_file() or p.suffix.lower() not in {
+        ".mp4", ".mov", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".mp3", ".m4v"
+    }:
         raise HTTPException(403, "Access denied or file not found")
     return FileResponse(p)
 

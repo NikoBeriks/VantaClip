@@ -360,6 +360,8 @@ class VantaAgent:
                 return {"error": "Project or video missing"}
             tr = self._load_transcript(proj)
             tl = dict(clip.get("timeline") or {})
+            if tl.get("native_version"):
+                raise ValueError("Versioned clip: use MCP edits")
 
             title = args.get("title") or clip["title"]
             start_t = float(args["start_time"]) if args.get("start_time") is not None else float(clip["start_time"])

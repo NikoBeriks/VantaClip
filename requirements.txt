@@ -1,4 +1,6 @@
 fastapi>=0.135.0
+mcp==2.3.0
+python-multipart>=0.0.20
 uvicorn>=0.40.0
 faster-whisper>=1.2.1
 yt-dlp>=2026.10.21

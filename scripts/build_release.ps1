@@ -22,6 +22,7 @@ if (Test-Path $PortableDir) { Remove-Item -Recurse -Force $PortableDir }
 New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
 
 Copy-Item -Path (Join-Path $Root "vanta.py") -Destination $PortableDir
+Copy-Item -Path (Join-Path $Root "vanta_mcp.py") -Destination $PortableDir
 Copy-Item -Path (Join-Path $Root "requirements.txt") -Destination $PortableDir
 Copy-Item -Path $IconPath -Destination (Join-Path $PortableDir "vanta_icon.ico")
 Copy-Item -Recurse -Path (Join-Path $Root "vanta_backend") -Destination (Join-Path $PortableDir "vanta_backend")

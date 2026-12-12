@@ -226,15 +226,26 @@ class JobStore:
     def save_clip(self, project_id: str, title: str, start_time: float, end_time: float, score: float = 0.0,
                   reasons: list[str] | None = None, aspect: str = "9:16", layout: str = "split",
                   description: str = "", timeline: dict | None = None, export_path: str | None = None,
-                  thumbnail_path: str | None = None, clip_id: str | None = None) -> dict[str, Any]:
+                  thumbnail_path: str | None = None, clip_id: str | None = None,
+                  expected_version: int | None = None) -> dict[str, Any]:
         cid = clip_id or uuid.uuid4().hex[:12]
         now = time.time()
         with _DB_LOCK, _connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT timeline_json FROM clips WHERE id=?", (cid,)).fetchone()
+            current = json.loads(row[0]).get("native_version") if row else None
+            if current != expected_version or (row and not clip_id):
+                raise ValueError("Clip revision conflict")
             conn.execute(
-                """INSERT OR REPLACE INTO clips
+                """INSERT INTO clips
                    (id, project_id, title, description, start_time, end_time, score, reasons_json,
                     aspect, layout, timeline_json, export_path, thumbnail_path, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET title=excluded.title,description=excluded.description,
+                   start_time=excluded.start_time,end_time=excluded.end_time,score=excluded.score,
+                   reasons_json=excluded.reasons_json,aspect=excluded.aspect,layout=excluded.layout,
+                   timeline_json=excluded.timeline_json,export_path=excluded.export_path,
+                   thumbnail_path=excluded.thumbnail_path""",
                 (
                     cid, project_id, title, description, start_time, end_time, score,
                     json.dumps(reasons or [], ensure_ascii=False), aspect, layout,

@@ -542,7 +542,9 @@ def save_template(tpl: dict[str, Any]) -> dict[str, Any]:
                 break
         if not replaced:
             items.insert(0, clean)
-        TEMPLATES_PATH.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = TEMPLATES_PATH.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(TEMPLATES_PATH)
         return copy.deepcopy(clean)
 
 

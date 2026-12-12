@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
 import { HardwareStatus } from '../types'
+import { NativeSettings } from './NativeSettings'
 
 export function SettingsHardware() {
   const [hw, setHw] = useState<HardwareStatus | null>(null)
@@ -240,6 +241,7 @@ export function SettingsHardware() {
       </div>
 
       {/* Diagnostics & Safe Cache Cleanup */}
+      <NativeSettings />
       <div className="card" style={{ marginTop: 16 }}>
         <h3>Диагностика зависимостей и управление кэшем</h3>
         {diag?.checks && (

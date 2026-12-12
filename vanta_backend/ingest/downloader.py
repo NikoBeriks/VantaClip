@@ -93,7 +93,7 @@ def extract_audio_wav(video_path: Path, audio_out: Path) -> Path:
 
 def fetch_url_metadata(url: str) -> dict[str, Any]:
     """Fetch VOD/video metadata using yt-dlp without downloading media."""
-    cmd = ["yt-dlp", "--dump-json", "--no-playlist", url]
+    cmd = ["yt-dlp", "--ignore-config", "--dump-json", "--no-playlist", url]
     out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE, creationflags=NO_WINDOW, timeout=45)
     data = json.loads(out.splitlines()[0])
     chapters = data.get("chapters") or []
@@ -258,6 +258,7 @@ def ingest_source(
             fmt = f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_height}][ext=mp4]/best[height<={max_height}]/best"
             cmd = [
                 "yt-dlp",
+                "--ignore-config",
                 "--no-playlist",
                 "--continue",
                 "--concurrent-fragments",
@@ -282,11 +283,16 @@ def ingest_source(
                 creationflags=NO_WINDOW,
             )
             assert proc.stdout is not None
-            for line in proc.stdout:
-                m = re.search(r"(\d+(?:\.\d+)?)%", line)
-                if m and progress_cb:
-                    pct = min(float(m.group(1)) / 100.0, 1.0)
-                    progress_cb(0.15 + pct * 0.55, f"Downloading: {pct * 100:.1f}%")
+            try:
+                for line in proc.stdout:
+                    m = re.search(r"(\d+(?:\.\d+)?)%", line)
+                    if m and progress_cb:
+                        pct = min(float(m.group(1)) / 100.0, 1.0)
+                        progress_cb(0.15 + pct * 0.55, f"Downloading: {pct * 100:.1f}%")
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
             rc = proc.wait()
             if rc != 0 or not video_path.exists():
                 raise RuntimeError(f"yt-dlp failed with exit code {rc}")

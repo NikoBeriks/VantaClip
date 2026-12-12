@@ -333,7 +333,7 @@ def build_stickers_ffmpeg_plan(
     for i, st in enumerate(ordered):
         effect = str(st.get("effect") or "fade").lower()
         delay = max(0.0, float(st.get("delay", 0.0)))
-        dur = max(0.6, float(st.get("duration", clip_dur)))
+        dur = max(0.01 if st.get("exact_interval") else 0.6, float(st.get("duration", clip_dur)))
         loop = bool(st.get("loop", True))
         t_end = clip_dur if loop and dur >= clip_dur else min(clip_dur, delay + dur)
 

@@ -462,6 +462,7 @@ def compute_caption_safe_box(
     safe_right_ratio: float = 0.14,
     layout_id: str | None = None,
     game_zoom: float = 1.0,
+    position_bottom: float | None = None,
 ) -> dict[str, int]:
     """Compute exact safe pixel box for subtitles, aware of layout geometry, zoom, and social UI."""
     horiz_margin = max(60, int(round(width * max(safe_left_ratio, min(safe_right_ratio, 0.10)))))
@@ -480,6 +481,8 @@ def compute_caption_safe_box(
             margin_v = int(round(height * max(0.24, min(0.30, safe_bottom_ratio + 0.025))))
     else:
         margin_v = int(round(height * 0.09))
+    if position_bottom is not None:
+        margin_v = int(round(height * max(safe_bottom_ratio, position_bottom)))
 
     return {
         "margin_l": horiz_margin,
@@ -502,11 +505,13 @@ def measure_subtitle_bounds(
     layout_id: str | None = None,
     custom_segments: list[dict[str, Any]] | None = None,
     game_zoom: float = 1.0,
+    position_bottom: float | None = None,
 ) -> dict[str, Any]:
     """Measure worst-case subtitle pixel width & safe-zone compliance before/after rendering."""
     style_cfg = resolve_subtitle_preset(preset)
     box = compute_caption_safe_box(
-        width, height, safe_bottom_ratio=safe_bottom_ratio, layout_id=layout_id, game_zoom=game_zoom
+        width, height, safe_bottom_ratio=safe_bottom_ratio, layout_id=layout_id, game_zoom=game_zoom,
+        position_bottom=position_bottom
     )
     # Smartphone-grade bold readability: 3.9% of height (~75px on 1080x1920)
     base_fs = (height * 0.039) if height > width else (height * 0.052)
@@ -651,6 +656,7 @@ def generate_word_highlight_ass(
     safe_bottom_ratio: float | None = None,
     layout_id: str | None = None,
     game_zoom: float = 1.0,
+    position_bottom: float | None = None,
 ) -> Path:
     """Create a pixel-measured, zero-jitter, frame-accurate word-highlight ASS subtitle file.
 
@@ -670,7 +676,8 @@ def generate_word_highlight_ass(
 
     bottom_r = safe_bottom_ratio if safe_bottom_ratio is not None else 0.24
     safe_box = compute_caption_safe_box(
-        width, height, safe_bottom_ratio=bottom_r, layout_id=layout_id, game_zoom=game_zoom
+        width, height, safe_bottom_ratio=bottom_r, layout_id=layout_id, game_zoom=game_zoom,
+        position_bottom=position_bottom
     )
 
     # Smartphone-grade bold readability: 3.9% of height (~75px on 1080x1920)
@@ -743,7 +750,9 @@ def generate_word_highlight_ass(
     ranges = keep_ranges or [(0.0, clip_dur)]
     prev_end_rel = 0.0
     use_pill = bool(style_cfg.get("pill_highlight", False))
-    pill_color = str(style_cfg.get("pill_color", "&H00FF4691"))
+    pill_color = highlight_color or str(style_cfg.get("pill_color", "&H00FF4691"))
+    if highlight_color and style_cfg.get("pill_color"):
+        h_col = style_cfg["highlight_color"]
     pill_text_color = str(style_cfg.get("pill_text_color", "&H00FFFFFF"))
     pill_text_outline = int(style_cfg.get("pill_text_outline", 1))
     pill_radius = int(style_cfg.get("pill_radius", 18))
