@@ -218,6 +218,11 @@ def test_gemini_free_only_and_multimodal_capabilities(scene, monkeypatch):
         model="gemini-3.5-flash", consent_cloud_text=True, consent_cloud_media=True,
         include_frames=True, include_audio=True,
     )
+    import hashlib
+    monkeypatch.delenv("VANTA_GEMINI_UNBILLED_KEY_SHA256", raising=False)
+    with pytest.raises(Fault, match="free_only"):
+        ai.provider_with_caps(fake_api_free, req_mm)
+    monkeypatch.setenv("VANTA_GEMINI_UNBILLED_KEY_SHA256", hashlib.sha256(b"fake-key").hexdigest())
     _, limit, caps = ai.provider_with_caps(fake_api_free, req_mm)
     assert limit == 49152
     assert caps["images"] is True and caps["audio"] is True
