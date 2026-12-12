@@ -376,7 +376,7 @@ class Queue:
         cfg = self.api.load_settings()
         step("transcribing", .05)
         tr = self.api.transcribe_audio_chunked(audio, folder, preferred_model=cfg["whisper_model"],
-            language=cfg["whisper_language"], use_cuda=cfg["use_cuda"],
+            language=cfg["whisper_language"], use_cuda=cfg["use_cuda"], allow_cpu=cfg.get("whisper_cpu_fallback",True),
             progress_cb=lambda v, _: step("transcribing", .05 + v*.6),
             cancel_event=cancel_event)
         step("analyzing", .7)

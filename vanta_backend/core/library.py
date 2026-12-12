@@ -100,6 +100,8 @@ def references(db, pid):
 def scan(db, project, action=None):
     pid = project["id"]
     root = media.project_dir(pid)
+    ensure(not db.execute("SELECT id FROM projects WHERE lower(id)=lower(?) AND id<>?",(pid,pid)).fetchone(),
+           "Одинаковые имена каталогов Windows")
     ensure(pid.lower() != "native", "Конфликт имён каталога")
     rendered = list(db.execute("SELECT id,preview FROM native_renders WHERE project_id=?", (pid,)))
     roots = [root, EXPORTS_DIR / pid]
@@ -160,8 +162,16 @@ def validate_outputs(store, db, pid, handles):
            "Нужны готовые MP4 для всех клипов. Проверьте незавершённые планы.")
     for c in clips:
         path = export_file(store, c["id"])
+        ensure(path.is_relative_to(EXPORTS_DIR/pid) or
+               (path.parent.parent==EXPORTS_DIR/"native" and db.execute(
+                   "SELECT 1 FROM native_renders WHERE id=? AND project_id=? AND clip_id=? AND preview=0",
+                   (path.parent.name,pid,c["id"])).fetchone()),"Проверьте принадлежность MP4 проекту")
         handles.enter_context(media.open_verified_readonly(path, [EXPORTS_DIR]))
         info = media.probe_media(path)
+        plan_data = json.loads(c["timeline_json"] or "{}").get("native_plan") or {}
+        if plan_data.get("segments"):
+            planned = sum(s["end"]-s["start"] for s in plan_data["segments"])
+            ensure(abs(planned-info["duration"])<=.35, "Длительность MP4 не совпадает с планом")
         ensure(info["duration"] > 0 and info["vcodec"] == "h264" and info["acodec"] == "aac",
                "Требуется читаемый MP4 с H.264 и AAC")
         # A readable moov atom alone does not establish that the last frames survived.
@@ -209,6 +219,8 @@ def apply(store, ids, action, token):
         manifest = plan(db, ids, action)
         ensure(token == manifest["token"], "Состав изменился. Повторите просмотр.")
         if action == "finish":
+            from .resources import guard
+            guard()
             for pid in ids:
                 validate_outputs(store, db, pid, handles)
         op = uuid4().hex

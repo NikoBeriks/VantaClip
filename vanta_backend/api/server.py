@@ -61,7 +61,7 @@ from ..core.branding import (
     save_template,
 )
 from ..core.hardware import get_system_status
-from ..core.jobs import JobStore
+from ..core.jobs import JobStore, JobCancelledError, check_cancelled
 from ..core.secrets import SecretStore
 from ..ingest.chat import analyze_chat_heatmap
 from ..ingest.downloader import ingest_source
@@ -178,7 +178,21 @@ def _build_llm_cfg(settings: dict[str, Any]) -> LLMConfig:
     )
 
 
-def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: float | None = None, auto_render: bool = True) -> None:
+_legacy_cancel: dict[str,threading.Event] = {}
+
+
+def _run_pipeline_job(job_id: str, start_sec=None, end_sec=None, auto_render=True):
+    cancel = _legacy_cancel[job_id] = threading.Event()
+    try:
+        job = store.get_job(job_id)
+        if job and job["status"]=="queued":
+            args = job["checkpoint"].get("import_args",[start_sec,end_sec,auto_render])
+            _legacy_pipeline(job_id,*args,cancel)
+    finally:
+        _legacy_cancel.pop(job_id,None)
+
+
+def _legacy_pipeline(job_id, start_sec, end_sec, auto_render, cancel):
     job = store.get_job(job_id)
     if not job:
         return
@@ -197,7 +211,7 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
 
     try:
         from ..core.resources import guard
-        guard()
+        guard(cancel)
         if job["status"] != "queued":
             return
         store.update_job(job_id, status="running", stage="downloading", progress=0.05, message="Загрузка медиа...")
@@ -209,7 +223,7 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                 proj_id,
                 job["source"],
                 progress_cb=lambda p, msg: store.update_job(job_id, progress=round(0.05 + p * 0.25, 3), message=msg),
-                download_section=sec_range,
+                download_section=sec_range, cancel_event=cancel,
             )
             store.update_project(
                 proj_id,
@@ -233,7 +247,8 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
             tr = transcribe_audio_chunked(
                 Path(proj["audio_path"]),
                 proj_dir,
-                preferred_model=settings.get("whisper_model", "medium"),
+                preferred_model=settings.get("whisper_model", "medium"), cancel_event=cancel,
+                allow_cpu=settings.get("whisper_cpu_fallback",True),
                 language=settings.get("whisper_language", "ru"),
                 use_cuda=bool(settings.get("use_cuda", True)),
                 progress_cb=lambda p, msg: store.update_job(job_id, progress=round(0.32 + p * 0.35, 3), message=msg),
@@ -256,7 +271,7 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                 wav_path=Path(proj["audio_path"]),
                 chat_heatmap=chat_heat,
                 game_hint=proj.get("game_hint", "auto"),
-                chapters=checkpoint.get("chapters"),
+                chapters=checkpoint.get("chapters"), cancel_event=cancel,
                 llm_cfg=_build_llm_cfg(settings),
                 min_clip_sec=float(profile.get("target_clip_min_sec", 18)),
                 max_clip_sec=float(profile.get("target_clip_max_sec", 50)),
@@ -332,7 +347,7 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
                 )
                 out_mp4 = EXPORTS_DIR / proj_id / f"{clip['id']}_{aspect.replace(':', 'x')}.mp4"
                 render_clip(
-                    video_path=Path(proj["video_path"]),
+                    video_path=Path(proj["video_path"]), cancel_event=cancel,
                     transcript=tr,
                     start_sec=float(m["start"]),
                     end_sec=float(m["end"]),
@@ -381,9 +396,12 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
             checkpoint["rendered"] = True
             store.update_job(job_id, checkpoint=checkpoint)
 
+        check_cancelled(cancel)
         store.update_job(job_id, status="completed", stage="done", progress=1.0, message="Готово")
         if settings.get("telegram_auto_send") and settings.get("telegram_chat_id"):
             send_message_to_telegram(f"VANTA Clips: проект '{proj['title']}' успешно обработан!", settings["telegram_chat_id"], secrets)
+    except JobCancelledError:
+        store.update_job(job_id,status="cancelled",message="Задача отменена")
     except Exception as exc:
         store.update_job(job_id, status="failed", error=str(exc), message=f"Ошибка: {exc}")
 
@@ -660,14 +678,15 @@ def import_sources_ep(req: ImportRequest) -> dict[str, Any]:
         if not s:
             continue
         proj = store.create_project(title=Path(s).name if "://" not in s else s, source_url=s, game_hint=req.game_hint)
-        job = store.create_job("pipeline", s, project_id=proj["id"])
+        job = store.create_job("pipeline", s, project_id=proj["id"],
+                               checkpoint={"import_args":[req.start_sec,req.end_sec,req.auto_render]})
         _EXECUTOR.submit(_run_pipeline_job, job["id"], req.start_sec, req.end_sec, req.auto_render)
         created.append(job)
     return {"jobs": created}
 
 
 @app.get("/api/jobs")
-def list_jobs_ep() -> dict[str, Any]:
+def list_jobs_ep(compact: bool = False) -> dict[str, Any]:
     from ..core.jobs import _connect
     jobs = store.list_jobs()
     with _connect(store.db_path) as db:
@@ -675,6 +694,11 @@ def list_jobs_ep() -> dict[str, Any]:
             row = db.execute("SELECT data FROM job_metrics WHERE job_id=?", (j["id"],)).fetchone()
             if row:
                 j["metrics"] = json.loads(row[0])
+            if compact:
+                checkpoint = j["checkpoint"]
+                result = checkpoint.get("clipmaster_result") or {}
+                j["checkpoint"] = {"notice":checkpoint.get("notice"),"clipmaster_result":{
+                    "status":result.get("status"),"clips":[{"status":c.get("status")} for c in result.get("clips",[])]}}
     return {"jobs": jobs}
 
 
@@ -685,6 +709,11 @@ def resume_job_ep(job_id: str) -> dict[str, Any]:
         return native_control("resume_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    from ..core.jobs import _connect
+    with _connect(store.db_path) as db:
+        if job["kind"] != "restore" and db.execute("SELECT 1 FROM project_archive WHERE project_id=?",
+                                                   (job["project_id"],)).fetchone():
+            raise HTTPException(409,"Сначала восстановите исходник")
     if job["status"] not in ("interrupted", "failed", "paused"):
         raise HTTPException(409, "Недоступно для этого состояния")
     if job["kind"] == "clipmaster_auto":
@@ -720,6 +749,8 @@ def cancel_job_ep(job_id: str) -> dict[str, Any]:
         raise HTTPException(404, "Job not found")
     if job["status"] in ("completed","cancelled"):
         raise HTTPException(409,"Задание уже завершено")
+    if job_id in _legacy_cancel:
+        _legacy_cancel[job_id].set()
     if job["kind"] == "restore" and job_id in restoring:
         restoring[job_id].set()
     if job["kind"] == "clipmaster_auto":

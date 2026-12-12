@@ -148,6 +148,12 @@ def open_verified_readonly(path: Path, roots: list[Path] | None = None):
             _CloseHandle(handle)
 
 
+def reserved(value):
+    if hasattr(os.path,"isreserved"):
+        return os.path.isreserved(str(value))
+    return Path(value).is_reserved()
+
+
 def local(value):
     """Reject device paths, alternate streams, relative paths and existing reparse points."""
     p = Path(value)
@@ -155,7 +161,7 @@ def local(value):
     for item in [*reversed(p.parents), p]:
         if item.name:
             require(not re.search(r'[:*?"<>|\x00-\x1f]', item.name) and not item.name.endswith((" ", "."))
-                    and not os.path.isreserved(str(item)), "invalid_path")
+                    and not reserved(item), "invalid_path")
         try:
             attrs = item.lstat()
         except FileNotFoundError:
@@ -172,7 +178,7 @@ def inside(path, root):
 
 
 def project_dir(pid):
-    require(bool(PROJECT_ID_RE.fullmatch(pid)) and not os.path.isreserved(pid), "invalid_project")
+    require(bool(PROJECT_ID_RE.fullmatch(pid)) and not reserved(pid), "invalid_project")
     return inside(PROJECTS_DIR / pid, DATA_DIR)
 
 

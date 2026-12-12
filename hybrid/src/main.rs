@@ -33,6 +33,7 @@ fn fetch(client: &Client, url: &str, index: usize, left: &AtomicU64) -> Result<(
     let mut out = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|_| "file")?;
     let mut buf = [0u8; 65536];
     let mut size = 0u64;
+    let expected = res.content_length();
     loop {
         let n = res.read(&mut buf).map_err(|_| "read")?;
         if n == 0 { break; }
@@ -41,7 +42,7 @@ fn fetch(client: &Client, url: &str, index: usize, left: &AtomicU64) -> Result<(
                 |v| v.checked_sub(n as u64)).is_err() { return Err("budget"); }
         out.write_all(&buf[..n]).map_err(|_| "write")?;
     }
-    if size == 0 || res.content_length().is_some_and(|v| v != size) { return Err("short"); }
+    if size == 0 || expected.is_some_and(|v| v != size) { return Err("short"); }
     out.sync_all().map_err(|_| "sync")?;
     drop(out);
     fs::rename(temp, format!("{index}.ts")).map_err(|_| "commit")

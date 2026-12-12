@@ -84,13 +84,15 @@ def source_stamp(project, roots):
     return digest([project["id"], str(path), st.st_ino, st.st_size, st.st_mtime_ns])
 
 
-def context(service, sel, *, desktop_source=None):
+def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
     from .service import clean
     p = service.store.get_project(sel["project_id"])
     c = service.store.get_clip(sel["clip_id"]) if sel["clip_id"] else None
     require(p and (not sel["clip_id"] or c and c["project_id"] == p["id"]), "project_scope")
     require(sel["operation"] == "discover" or c and editing.version(c), "native_clip_required")
     length = round((p["duration"] or 0) * 1000)
+    if desktop_end_ms is not None:
+        require(sel["start_ms"] < desktop_end_ms <= sel["start_ms"]+sel["seconds"]*1000,"source_range_conflict")
     if desktop_source is None:
         stamp = source_stamp(p, service.roots())
         actual = media.probe_media(media.video(p, service.roots()))["duration"]
@@ -101,7 +103,7 @@ def context(service, sel, *, desktop_source=None):
             require(not p.get("video_path"), "source_changed")
             path = media.media_file(path, [media.project_dir(p["id"]) / "stream14"])
             size = media.probe_media(path)["duration"]
-            require(offset*1000 <= sel["start_ms"] and min(length,sel["start_ms"]+sel["seconds"]*1000)
+            require(offset*1000 <= sel["start_ms"] and min(length,desktop_end_ms or sel["start_ms"]+sel["seconds"]*1000)
                     <= round((offset+size)*1000), "source_range_conflict")
             stamp = digest([p["id"], identity, offset, path.stat().st_size])
             actual = length / 1000
@@ -113,7 +115,7 @@ def context(service, sel, *, desktop_source=None):
     require(actual > 0 and abs(actual*1000-length) <= 100, "source_duration_mismatch")
     length = min(length, round(actual*1000))
     lo = sel["start_ms"]
-    hi = min(length, lo + sel["seconds"] * 1000)
+    hi = min(length, desktop_end_ms or lo + sel["seconds"] * 1000)
     require(lo < hi, "source_range_conflict")
     window = dict(start=lo/1000, seconds=(hi-lo)/1000, offset=0, limit=50)
     records, missing, truncated, speech_bounds = [], [], [], []
@@ -346,7 +348,7 @@ def read(service, request):
     return context(service, sel) if sel else skill()
 
 
-def apply(service, args, actor, authorize, *, desktop_source=None):
+def apply(service, args, actor, authorize, *, desktop_source=None, desktop_end_ms=None):
     proposal = args["clipmaster"]
     sel = proposal["selection"]
     require(args["clip_id"] == sel["clip_id"] and args.get("plan") is None and
@@ -364,7 +366,7 @@ def apply(service, args, actor, authorize, *, desktop_source=None):
             require(prior["digest"] == fingerprint, "idempotency_conflict")
             return dict(json.loads(prior["result"]), reused=True)
         require(editing.version(c) == args["expected_version"], "version_conflict")
-        packet = context(service, sel, desktop_source=desktop_source)
+        packet = context(service, sel, desktop_source=desktop_source, desktop_end_ms=desktop_end_ms)
         checked = validate(packet, proposal)
         p = service.store.get_project(pid)
         summary = dict(clip_id=c["id"], project_id=pid, version=editing.version(c)+1,

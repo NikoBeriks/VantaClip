@@ -1,4 +1,4 @@
-"""VANTA ClipMaster 1.3.0 — Automatic Multi-Stage Full-Stream Pipeline.
+"""VANTA ClipMaster 1.4.0-dev — Automatic Multi-Stage Full-Stream Pipeline.
 
 Provides end-to-end automated analysis and professional montage for Twitch VODs and
 local videos without manual window selection:
@@ -45,7 +45,6 @@ from ..video.thumbnails import generate_clip_metadata, generate_clip_thumbnail
 from ..video.visual_qc import run_visual_qc_v2
 from . import clipmaster as cm_ai, providers
 from .analyzer import analyze_moments
-from .moment_intelligence import detect_stream_webcam
 from .transcriber import transcribe_audio_chunked
 
 
@@ -176,7 +175,7 @@ def _build_multimodal_batch_ranking_prompt(
     """Construct a compact, token-efficient prompt to evaluate up to 12 stream candidates in 1 API call."""
     skill_data = cm.skill({"comedy": "humor and sarcasm", "story": "narrative completeness"})
     system_payload = {
-        "role": "VANTA ClipMaster 1.3.0 Stream Highlight Director",
+        "role": "VANTA ClipMaster 1.4.0-dev Stream Highlight Director",
         "skill_version": skill_data["version"],
         "rules": [
             "Evaluate each candidate on 6 axes (0-4): meaning, surprise, reaction, standalone, boundaries, evidence_quality.",
@@ -401,7 +400,7 @@ def _pipeline(
     progress_cb: Callable[[str, float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Run the full automated VANTA ClipMaster 1.3.0 pipeline on a Twitch VOD or local video."""
+    """Run the full automated VANTA ClipMaster 1.4.0-dev pipeline on a Twitch VOD or local video."""
     t_start = time.monotonic()
     cp = checkpoint if checkpoint is not None else {}
     run_id = cp.setdefault("run_id","cmrun_" + uuid.uuid4().hex[:10])
@@ -426,6 +425,8 @@ def _pipeline(
     t0 = time.monotonic()
     proj = store.get_project(project_id) if project_id else None
     source = source_url or (proj or {}).get("source_url") or ""
+    if mode == "smart" and not (proj or {}).get("video_path") and "twitch.tv/" in source.lower() and not VOD.fullmatch(source):
+        raise RuntimeError("Укажите запись Twitch VOD или выберите полную загрузку.")
     if proj and not proj.get("video_path") and mode == "smart" and VOD.fullmatch(source):
         stream = Stream(project_id,source,settings,report,cancel_event)
         stack.callback(stream.close)
@@ -447,7 +448,7 @@ def _pipeline(
         if not proj or not proj.get("video_path"):
             src = str(source_url or (proj.get("source_url") if proj else "") or "").strip()
             require(src, "invalid_parameters", "Provide project_id with video or source_url")
-            report("ingesting", 0.05, "Загрузка видео / Twitch VOD...")
+            report("connecting" if VOD.fullmatch(src) else "ingesting", 0.05, "Загрузка видео / Twitch VOD...")
             if not proj:
                 proj = store.create_project(title="ClipMaster Проект", source_url=src)
                 project_id = proj["id"]
@@ -582,7 +583,7 @@ def _pipeline(
                     consent_cloud_media=consent_cloud_media,
                     include_frames=True,
                     include_audio=False,
-                    max_calls=2,
+                    max_calls=3,
                 )
                 client, limit, mcaps = cm_ai.provider_with_caps(api, dummy_req)
             except Exception as exc:
@@ -707,6 +708,14 @@ def _pipeline(
             webcam_status = "present" if cam1_crop else "unknown"
             target = cp.get("target")
             if not target:
+                # A silent candidate must carry measured frame evidence to satisfy HLT-02.
+                lo,hi = cand["start"],cand["end"]
+                if not any(lo<=r["start"]<r["end"]<=hi for r in tr_segments):
+                    observed = media.events(proj,dict(start=lo,seconds=hi-lo,limit=50,offset=0),
+                                            {"scene","visual","ocr","face","game"})
+                    if not any(lo<=e["start"]<e["end"]<=hi for e in observed.get("items",[])):
+                        rejected_candidates.append(dict(cand_id=cand["cand_id"],reject_rule="HLT-02"))
+                        continue
                 from ..core.jobs import _connect
                 receipt = (cm.digest(["auto",run_id,idx]),cm.digest([project_id,cand]),{"project_id":project_id})
                 with _connect(store.db_path) as db:
@@ -730,11 +739,8 @@ def _pipeline(
                 )
                 ver = res_cam["version"]
 
-            # Shift the integer-second context back when possible to avoid bisecting the next utterance.
-            win_sec = max(1, min(120, math.ceil(cand["end"] - cand["start"])))
-            proposed = max(0,cand["end"]-win_sec)
-            if not any(seg["start"] < proposed < seg["end"] for seg in tr_segments):
-                cand = dict(cand,start=proposed)
+            end_ms = round(cand["end"]*1000)
+            win_sec = max(1,min(120,math.ceil((end_ms-round(cand["start"]*1000))/1000)))
             sel_obj = Selection(
                 project_id=project_id,
                 clip_id=clip_id,
@@ -751,11 +757,11 @@ def _pipeline(
 
             audit = current["timeline"].get("native_clipmaster")
             if audit:
-                require(audit["source_stamp"]==cm.context(service,sel_obj,desktop_source=desktop_source)["source_stamp"],
+                require(audit["source_stamp"]==cm.context(service,sel_obj,desktop_source=desktop_source,desktop_end_ms=end_ms)["source_stamp"],
                         "source_changed")
                 clip_plan = audit["plan"]
             else:
-                packet = cm.context(service, sel_obj, desktop_source=desktop_source)
+                packet = cm.context(service, sel_obj, desktop_source=desktop_source,desktop_end_ms=end_ms)
                 clip_plan = _build_clipmaster_plan_for_candidate(
                     packet,
                     cand,
@@ -779,7 +785,7 @@ def _pipeline(
                     dict(clip_id=clip_id, expected_version=ver, clipmaster=proposal),
                     actor="desktop_clipmaster",
                     authorize=lambda: None,
-                    desktop_source=desktop_source,
+                    desktop_source=desktop_source, desktop_end_ms=end_ms,
                 )
                 ver = applied["version"]
 
@@ -817,7 +823,7 @@ def _pipeline(
                         r_args["source_segments"] = [dict(start=s["start"]-offset,end=s["end"]-offset)
                                                      for s in r_args["source_segments"]]
                         require(all(s["start"]>=0 for s in r_args["source_segments"]), "source_range_conflict")
-                    report("rendering", base_pct + 0.12/len(selected), f"NVENC рендер клипа {idx + 1}/{len(selected)} (попытка {iterations + 1})...")
+                    report("rendering", base_pct + 0.12/len(selected), f"Рендер клипа {idx + 1}/{len(selected)} (попытка {iterations + 1})...")
                     render_info = render_clip(
                         video_path=video_path,
                         out_mp4=out_mp4,

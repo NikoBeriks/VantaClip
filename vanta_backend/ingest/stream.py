@@ -110,7 +110,7 @@ def discover(source, cancel):
         if proc.poll() is None:
             kill_process_tree(proc)
     if proc.returncode:
-        raise StreamError("Twitch VOD недоступен. Проверьте сеть и права доступа.")
+        raise ConnectionError("Twitch VOD недоступен. Проверьте сеть и права доступа.")
     data = json.loads(raw)
     variants = [f for f in data.get("formats",[]) if f.get("protocol","").startswith("m3u8")
                 and f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("height")]
@@ -226,7 +226,7 @@ class Stream:
                 self.signature, self.title, self.lists = sig,title,lists
                 self.duration = float(a[-1].end)
                 return
-            except (StreamError,httpx.HTTPError,ValueError) as exc:
+            except (httpx.HTTPError,ConnectionError,ValueError) as exc:
                 wait_retry(exc,attempt,self.cancel,lambda msg:self.report("connecting",pct,msg))
 
     @contextmanager
@@ -295,12 +295,16 @@ class Stream:
         segments, moments, events = [], [], []
         model = cfg.get("whisper_model","medium")
         lang = cfg.get("whisper_language","ru")
+        began = time.monotonic()
+        downloaded_duration = 0.
         with SpeechSession(model,cfg.get("use_cuda",True),cfg.get("whisper_cpu_fallback",True)) as session:
             for i,group in enumerate(groups):
                 check_cancelled(self.cancel)
                 offset = float(group[0].start)
                 pct = .03+.5*offset/self.duration
-                label = f"{i+1}/{len(groups)} · {offset:.0f} из {self.duration:.0f} с"
+                label = f"Окно {i+1}/{len(groups)} · сегментов {len(group)} · осталось {self.duration-offset:.0f} с записи"
+                if downloaded_duration:
+                    label += f" · {downloaded_duration/(time.monotonic()-began):.2f}×"
                 folder = media.local(self.root / ("chunk_"+self.key(group)))
                 cache = media.local(folder / "result.json")
                 fingerprint = [self.signature,model,lang,2]
@@ -329,6 +333,7 @@ class Stream:
                             c["_camera"] = {k:camera.get(k) for k in ("has_webcam","cam_crop")} if camera else {}
                         saved = dict(key=fingerprint,segments=tr["segments"],events=timeline,candidates=candidates)
                         atomic(cache,json.dumps(saved,ensure_ascii=False).encode())
+                        downloaded_duration += float(group[-1].end-group[0].start)
                 else:
                     self.report("discovering",pct,"Из кэша · "+label)
                 for name,output in (("segments",segments),("events",events),("candidates",moments)):

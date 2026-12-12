@@ -58,6 +58,8 @@ class Gateway:
             self.nonces[nonce] = now
             op = msg["op"]
             self.last = time.monotonic()
+            if self.maintenance and op not in ("ping","keep","leave"):
+                return Response(status_code=409)
             if op == "ping":
                 result = {"port": self.port}
             elif op == "window":
@@ -93,6 +95,8 @@ class Gateway:
         # transaction excludes desktop writers, active readers and signed tool calls.
         path = request.url.path
         exclusive = path == "/api/native/library/apply" and request.method == "POST"
+        if self.maintenance and path == "/_native" and request.method == "POST":
+            return await self.receive(request)
         if self.maintenance or (exclusive and (self.users or self.api._EXECUTOR.busy())):
             return Response("Библиотека занята. Завершите активные операции.", status_code=409)
         self.users += 1
