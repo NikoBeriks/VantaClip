@@ -95,7 +95,7 @@ block = (
 raw = cfg_path.read_text(encoding='utf-8-sig') if cfg_path.exists() else ''
 pattern = re.compile(r'(?ms)^\[mcp_servers\.vanta_clips\]\r?\n.*?(?=^\[|\Z)')
 if pattern.search(raw):
-    updated = pattern.sub(block + '\n', raw, count=1)
+    updated = pattern.sub(lambda _m: block + '\n', raw, count=1)
 else:
     sep = '\n' if raw and not raw.endswith('\n') else ''
     updated = raw + sep + ('\n' if raw else '') + block

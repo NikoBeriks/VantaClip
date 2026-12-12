@@ -1,8 +1,12 @@
-# VANTA Clips 1.2.0 — Final MCP Hardening & Release Candidate (Готово к утверждению)
+# VANTA Clips 1.2.0 — Native MCP (Релиз установлен и принят)
 
-**12 декабря 2026. Финальное укрепление VANTA Clips 1.2.0 в изолированной ветке `qa/vanta-1.2-acceptance` завершено.** Стабильная контрольная точка `master` / `v1.1.2` (`e637a55`) и установленная рабочая программа не изменялись.
-
-Реализованы и проверены: совместимость с legacy ID (`vod_2953980180_full`), безопасная отмена активных загрузок VOD / анализа / одиночных FFmpeg-рендеров с завершением дерева процессов и атомарным экспортом, автоочистка осиротевших временных файлов при старте, раздельные права для Codex и Antigravity с криптографической идентификацией через DPAPI-токены (`VANTA_MCP_CLIENT_TOKEN`), усиленная Windows TOCTOU-защита (`CreateFileW` + `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_SHARE_READ` + `GetFinalPathNameByHandleW`), реальная загрузка и анализ нового Twitch VOD (`2951147216`) через MCP с проверкой переподключения и сетевых ошибок, совместимость PyAV 19.1.0 + Python 3.14, автосоздание изолированного `.venv` (`mcp==2.3.0`) в установщике `VANTA-Clips-Setup.exe` без изменения глобального Python (`mcp==1.30.0`), версия `1.2.0` в UI/лаунчере/установщике/PE-метаданных, скрипты `scripts/switch_mcp_to_installed.ps1` и `scripts/backup_and_rollback.ps1` (проверены на копии пользовательских данных 1.1.2). Автотесты: **31/31 PASSED** (`tests/test_vanta.py` + `tests/test_native_mcp.py`). Полные результаты — в [MCP_ACCEPTANCE_REPORT.md](MCP_ACCEPTANCE_REPORT.md). Слияние веток и обновление рабочей установки ожидают отдельного утверждения пользователя.
+**12 декабря 2026. Релиз VANTA Clips 1.2.0 завершён, установлен и проверен.**
+- **Ветки и тег:** `qa/vanta-1.2-acceptance` (`0747f6a`) слита в `feature/vanta-1.2-native-mcp` и `master`; создан релизный тег `v1.2.0`. Предыдущая стабильная контрольная точка `v1.1.2` (`e637a55`) сохранена в истории Git.
+- **Установленное приложение:** `C:\Users\Рахим\AppData\Local\VANTA Clips` (`VANTA-Clips.exe` PE `1.2.0.0`, реестр `1.2.0`, изолированное `.venv` с `mcp==2.3.0`, глобальный Python не изменялся — `mcp==1.30.0`).
+- **Резервная копия 1.1.2:** `C:\Users\Рахим\AppData\Local\VANTA_Clips_Backup_20261212_150833` (49 файлов, SHA-256 `manifest.json`, `SQLite integrity_check=ok`, откат через `scripts/backup_and_rollback.ps1 -Action Rollback`).
+- **Сохранность данных:** сохранены все 7 проектов (включая legacy `vod_2953980180_full`), 8 клипов, кэш, профиль стримера, шаблоны, настройки и `secrets.dpapi` (подтверждено по SHA-256 и `PRAGMA integrity_check=ok`).
+- **MCP-конфигурации и раздельные права:** `~/.gemini/config/mcp_config.json` (Antigravity — 78 инструментов) и `~/.codex/config.toml` (Codex — 37 Read-инструментов) переключены на постоянную установку с раздельными DPAPI-токенами (`VANTA_MCP_CLIENT_TOKEN`), без ссылок на QA-worktree/Temp. Проверены запуск `VANTA-Clips.exe`, CUDA (`1`), NVENC (`h264_nvenc`/`hevc_nvenc`), раздельные права и живое STDIO-подключение к установленной 1.2.0.
+- **Доказательства приёмки:** [MCP_ACCEPTANCE_REPORT.md](MCP_ACCEPTANCE_REPORT.md), 3 готовых клипа в QA-worktree (`qa_clips/`) и сам QA-worktree сохранены до отдельного подтверждения пользователя. Дизайн MONO, Design Lab и ClipMaster не изменялись.
 
 ## Архив состояния 1.0 Personal
 
