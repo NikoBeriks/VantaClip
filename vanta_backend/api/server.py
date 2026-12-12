@@ -18,7 +18,8 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from ..native import bridge, editing, gateway
 from .clipmaster import cancel_auto_job as cancel_clipmaster_auto_job, router as clipmaster_router
 from ..native.contract import Fault
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
+from .playback import router as playback_router
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -414,6 +415,7 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=_lifespan)
 gateway.install(app)
 app.include_router(clipmaster_router)
+app.include_router(playback_router)
 
 
 def native_control(action, jid):
@@ -751,7 +753,7 @@ def reanalyze_project_ep(project_id: str, req: AnalyzeRequest | None = None) -> 
 
 @app.get("/api/clips")
 def list_all_clips_ep() -> dict[str, Any]:
-    return {"clips": store.list_all_clips()}
+    return {"clips": store.list_all_clips(limit=-1)}
 
 
 @app.delete("/api/clips/{clip_id}")
@@ -1329,17 +1331,6 @@ def storage_cleanup_ep() -> dict[str, Any]:
             freed += f.stat().st_size
             f.unlink(missing_ok=True)
     return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 2)}
-
-
-@app.get("/api/media/file")
-def serve_media_file(path: str) -> FileResponse:
-    p = Path(path).resolve()
-    allowed_roots = [PROJECTS_DIR.resolve(), EXPORTS_DIR.resolve(), ASSETS_DIR.resolve()]
-    if not any(p.is_relative_to(r) for r in allowed_roots) or not p.is_file() or p.suffix.lower() not in {
-        ".mp4", ".mov", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".mp3", ".m4v"
-    }:
-        raise HTTPException(403, "Access denied or file not found")
-    return FileResponse(p)
 
 
 # --- VANTA 1.1 Unified Visual Studio Endpoints ---

@@ -475,3 +475,11 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.viewer { flex: 2 1 420px; min-width: 0; display: grid; gap: 12px; }
+.viewer video { width:100%; height:clamp(280px,55vh,680px); background:#020305; object-fit:contain; border-radius:10px; }
+.viewer video:fullscreen { height:100vh; }
+.viewer small { color:var(--platinum-2); }
+.viewer .row,.library-tools { flex-wrap:wrap; }
+.viewer select,.library-tools select,.library-tools input { width:auto; }
+[role=alert] { color:#ffa49b; overflow-wrap:anywhere; }

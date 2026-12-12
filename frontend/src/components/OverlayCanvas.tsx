@@ -174,9 +174,9 @@ export function OverlayCanvas({
       >
         {videoUrl ? (
           <video
-            src={videoUrl}
+            key={videoUrl} preload="metadata" src={videoUrl}
             controls
-            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+            style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
           />
         ) : (
           <div

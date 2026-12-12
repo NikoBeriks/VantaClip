@@ -6,12 +6,23 @@ async function req<T>(url: string, opts?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     const txt = await res.text()
-    throw new Error(txt || `HTTP ${res.status}`)
+    let message = txt
+    try {
+      const detail = JSON.parse(txt).detail
+      message = typeof detail === 'string' ? detail : detail?.hint || detail?.code || txt
+    } catch { /* plain text */ }
+    throw new Error(message || (res.status === 403 ? 'Сессия истекла. Откройте приложение заново.' : 'HTTP ' + res.status))
   }
   return res.json() as Promise<T>
 }
 
 export const api = {
+  pickSource: () => req<{path:string}>('/api/native/media/pick', {method:'POST'}),
+  mediaInfo: (id:string, signal:AbortSignal) => req<{vcodec:string,acodec:string,fps:number}>(
+    clipUrl(id) + '/info/detail', {signal}),
+  frameTimes: (id:string) => req<number[]>(clipUrl(id) + '/info/frames'),
+  fileAction: (id:string, action:'open'|'export'|'reveal') =>
+    req<{ok:boolean}>(clipUrl(id) + '/' + action, {method:'POST'}),
   hardware: () => req<any>('/api/hardware'),
   diagnostics: () => req<any>('/api/diagnostics'),
   storageStats: () => req<any>('/api/storage/stats'),
@@ -140,6 +151,8 @@ export const api = {
   deleteMonitor: (id: string) => req<any>(`/api/monitors/${id}`, { method: 'DELETE' }),
   checkMonitors: () => req<any>('/api/monitors/check', { method: 'POST' }),
 }
+
+export const clipUrl = (id: string) => '/api/native/media/' + encodeURIComponent(id)
 
 export function mediaUrl(path?: string | null): string {
   if (!path) return ''

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { api, mediaUrl } from '../api'
+import { ClipPlayer } from './ClipPlayer'
+import { api, clipUrl } from '../api'
 import { ClipItem } from '../types'
 
 interface Props {
@@ -13,13 +14,23 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
   const [ratings, setRatings] = useState<Record<string, 1 | -1>>({})
   const [msg, setMsg] = useState('')
 
+  const [query, setQuery] = useState('')
+  const [aspect, setAspect] = useState('')
+  const [order, setOrder] = useState('date')
+  const visible = clips.filter(c => c.export_path && (!aspect || c.aspect === aspect)
+    && (c.title + ' ' + c.project_title).toLowerCase().includes(query.toLowerCase()))
+  if (order === 'title') visible.sort((a,b) => a.title.localeCompare(b.title))
+  if (order === 'duration') visible.sort((a,b) => (b.end_time - b.start_time) - (a.end_time - a.start_time))
+  const show = (c:ClipItem) => { setActivePreview(c); window.scrollTo({top:0}); document.querySelector('.main-area')?.scrollTo({top:0}) }
+  const action = (id:string, name:'export'|'open'|'reveal') => api.fileAction(id, name)
+    .then(r => setMsg(r.ok && name === 'export' ? 'Копия сохранена' : '')).catch(e => setMsg(e.message))
   const load = async () => {
     const r = await api.allClips()
     setClips(r.clips || [])
   }
 
   useEffect(() => {
-    load().catch(() => {})
+    load().catch(e => setMsg(e.message))
   }, [])
 
   const runQc = async (id: string) => {
@@ -43,6 +54,7 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
   }
 
   const delClip = async (id: string) => {
+    if (!window.confirm('Удалить запись о клипе из библиотеки? MP4 останется на диске.')) return
     await api.deleteClip(id)
     if (activePreview?.id === id) setActivePreview(null)
     await load()
@@ -50,23 +62,21 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      <div className="hero-banner">
-        <div className="page-title">Мои клипы</div>
-        <div className="page-sub">
-          Все готовые MP4 ролики без обязательных водяных знаков. Предпросмотр, контроль качества (QC), отправка в Telegram и переход в редактор.
-        </div>
+      <div className="row library-tools">
+        <h1>Нарезки</h1>
+        <input aria-label="Поиск" placeholder="Клип или проект" value={query} onChange={e => setQuery(e.target.value)}/>
+        <select aria-label="Формат" value={aspect} onChange={e => setAspect(e.target.value)}>
+          <option value="">Все форматы</option>{['9:16','16:9','1:1','4:5'].map(x => <option key={x}>{x}</option>)}
+        </select>
+        <select aria-label="Сортировка" value={order} onChange={e => setOrder(e.target.value)}>
+          <option value="date">Сначала новые</option><option value="title">По названию</option><option value="duration">По длительности</option>
+        </select>
       </div>
-
       {msg && <div className="badge">{msg}</div>}
 
       {activePreview?.export_path && (
         <div className="card" style={{ display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-          <video
-            src={mediaUrl(activePreview.export_path)}
-            controls
-            autoPlay
-            style={{ width: 260, maxHeight: 460, borderRadius: 12, background: '#000' }}
-          />
+          <ClipPlayer key={activePreview.id} id={activePreview.id} />
           <div style={{ flex: 1, minWidth: 240, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontWeight: 700, fontSize: 16 }}>{activePreview.title}</div>
             <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -76,7 +86,10 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
               {activePreview.export_path}
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="btn primary" onClick={() => onOpenClipInEditor(activePreview)}>Открыть в Редакторе</button>
+              <button className="primary" onClick={() => action(activePreview.id,'export')}>Экспорт</button>
+              <button onClick={() => action(activePreview.id,'open')}>Открыть файл</button>
+              <button onClick={() => action(activePreview.id,'reveal')}>Проводник</button>
+              <button className="btn" onClick={() => onOpenClipInEditor(activePreview)}>Открыть в Редакторе</button>
               <button className="btn" onClick={() => runQc(activePreview.id)}>Проверить QC</button>
               <button className="btn" onClick={() => sendTg(activePreview.id)}>В Telegram</button>
               <button className="btn" onClick={() => setActivePreview(null)}>Закрыть превью</button>
@@ -85,26 +98,26 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
         </div>
       )}
 
-      {clips.length === 0 ? (
+      {visible.length === 0 ? (
         <div className="card" style={{ color: 'var(--muted)' }}>
-          Пока нет готовых клипов. Вставьте ссылку Twitch на Главной или смонтируйте момент в разделе Трансляции.
+          Нет готовых клипов с такими параметрами.
         </div>
       ) : (
         <div className="grid-3">
-          {clips.map((c) => {
+          {visible.map((c) => {
             const qc = qcMap[c.id]
             return (
               <div key={c.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {c.thumbnail_path ? (
                   <img
-                    src={mediaUrl(c.thumbnail_path)}
+                    src={clipUrl(c.id) + '/thumbnail'} loading="lazy"
                     alt={c.title}
                     style={{ width: '100%', height: 150, objectFit: 'cover', borderRadius: 8, cursor: 'pointer' }}
-                    onClick={() => setActivePreview(c)}
+                    onClick={() => show(c)}
                   />
                 ) : (
                   <div
-                    onClick={() => setActivePreview(c)}
+                    onClick={() => show(c)}
                     style={{ height: 150, borderRadius: 8, background: 'var(--obsidian-3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted)', cursor: 'pointer' }}
                   >
                     MP4 Превью
@@ -121,7 +134,7 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
                 )}
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto' }}>
                   {c.export_path && (
-                    <button className="btn primary" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => setActivePreview(c)}>
+                    <button className="btn primary" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => show(c)}>
                       Смотреть
                     </button>
                   )}
@@ -130,6 +143,8 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
                   </button>
                   <button className="btn" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => runQc(c.id)}>
                     QC
+                  </button>
+                  <button onClick={() => action(c.id,'export')}>Экспорт
                   </button>
                   <button
                     className={`btn ${ratings[c.id] === 1 ? 'primary' : ''}`}
