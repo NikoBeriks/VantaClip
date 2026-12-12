@@ -359,7 +359,7 @@ def _assemble_segments(source: Path, segments: list[dict], dest: Path) -> None:
         filters.extend([f"[{i}:v]setpts=PTS-STARTPTS[v{i}]", f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]"])
         labels.append(f"[v{i}][a{i}]")
     filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=1[v][a]")
-    subprocess.run(["ffmpeg", "-nostdin", "-n", *inputs, "-filter_complex", ";".join(filters),
+    subprocess.run(["ffmpeg", "-nostdin", "-y", *inputs, "-filter_complex", ";".join(filters),
                     "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
                     "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dest)],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NO_WINDOW)

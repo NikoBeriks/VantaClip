@@ -116,6 +116,7 @@ def words_for(plan, transcript):
 
 def validate(plan, source_duration):
     p = Plan.model_validate(plan).model_dump()
+    require(source_duration is not None and source_duration > 0, "unavailable", "Source media duration unavailable")
     total = duration(p["segments"])
     regions = p["custom_regions"]
     require(len({r["id"] for r in regions}) == len(regions), "duplicate_region")
@@ -201,6 +202,197 @@ def director_plan(moment):
                 layers=layers, mix=mix).model_dump()
 
 
+def project_to_studio(plan):
+    """Project canonical native_plan fields into Studio-readable timeline keys."""
+    out = style_fields(plan)
+    mix = plan.get("mix") or {}
+    out["normalize_audio"] = bool(mix.get("normalize_audio", True))
+    out["denoise_audio"] = bool(mix.get("denoise_audio", False))
+    out["volume_gain"] = float(mix.get("volume_gain", 1.0))
+    cues = mix.get("cues") or []
+    out["sfx_style"] = cues[0]["style"] if cues else "none"
+    handles = profile()
+    banners, stickers = [], []
+    for layer in plan.get("layers") or []:
+        length = round(float(layer["end"]) - float(layer["start"]), 4)
+        if layer["kind"] == "banner":
+            platform = BANNER_PRESETS.get(layer["preset"], {}).get("platform", "twitch")
+            banners.append({
+                "preset": layer["preset"],
+                "platform": platform,
+                "nick": handles.get(HANDLES.get(platform, ""), ""),
+                "x": layer["x"],
+                "y": layer["y"],
+                "scale": layer["scale"],
+                "animation": layer["animation"],
+                "timing_mode": "custom",
+                "start_sec": layer["start"],
+                "duration_sec": length,
+            })
+        else:
+            stickers.append({
+                "sticker_id": layer["preset"],
+                "x": layer["x"],
+                "y": layer["y"],
+                "scale": layer["scale"],
+                "effect": layer["animation"],
+                "delay": layer["start"],
+                "duration": length,
+            })
+    out["banners"] = banners
+    out["stickers"] = stickers
+    return out
+
+
+def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, studio_tl, source_duration):
+    """Merge Studio UI or AI Director edits into the unified versioned native_plan.
+
+    Returns (timeline_dict, warnings). Preserves MCP-authored tracks (words, framing,
+    multi-segment cuts, highlight, bottom, game_crop) and records a legacy_backup if
+    migrating a legacy 1.1.2 clip with non-portable fields.
+    """
+    import copy
+
+    warnings = []
+    studio_tl = dict(studio_tl or {})
+    prev_tl = dict(existing_clip.get("timeline") or {}) if existing_clip else {}
+    cur_ver = int(prev_tl.get("native_version") or 0)
+    legacy_backup = prev_tl.get("legacy_backup")
+
+    if existing_clip and "native_plan" in prev_tl:
+        plan = copy.deepcopy(prev_tl["native_plan"])
+    else:
+        if existing_clip and not cur_ver:
+            non_portable = [k for k in ("overlays", "cut_ranges", "remove_silence", "music_path") if prev_tl.get(k)]
+            if non_portable:
+                legacy_backup = copy.deepcopy(prev_tl)
+                warnings.append(
+                    f"Сохранена резервная копия legacy_backup для непереносимых полей 1.1.2: {', '.join(non_portable)}"
+                )
+        base_style = style_fields({**prev_tl, "layout": layout, "aspect": aspect})
+        plan = Plan(**base_style, segments=[dict(start=float(start_time), end=float(end_time))]).model_dump()
+
+    # Update timeline span if start/end changed on a single-segment plan
+    old_start = min(s["start"] for s in plan["segments"])
+    old_end = max(s["end"] for s in plan["segments"])
+    if abs(float(start_time) - old_start) > 1e-3 or abs(float(end_time) - old_end) > 1e-3:
+        if len(plan["segments"]) == 1:
+            remap(plan, [dict(start=float(start_time), end=float(end_time))])
+        else:
+            warnings.append("Многосегментная шкала сохранена; для изменения отдельных сегментов используйте MCP.")
+
+    # Normalize layout/aspect and style fields
+    resolved_layout = layout if layout in LAYOUT_BY_ID else LEGACY_LAYOUT_MAP.get(layout, plan["layout"])
+    plan["layout"] = resolved_layout
+    if aspect in ("9:16", "16:9", "1:1", "4:5"):
+        plan["aspect"] = aspect
+
+    for field in ("subtitle_preset", "subtitle_scale", "add_subtitles", "add_zoom", "rotate_banners",
+                  "split_ratio", "game_zoom", "cam1_crop", "cam2_crop", "custom_regions"):
+        if field in studio_tl:
+            val = studio_tl[field]
+            if field == "subtitle_preset" and val not in SUBTITLE_PRESETS and val not in SUBTITLE_PRESET_ALIASES:
+                continue
+            if field == "custom_regions" and val is None:
+                continue
+            if field == "subtitle_scale" and val is not None:
+                val = max(0.65, min(1.5, float(val)))
+            if field == "split_ratio" and val is not None:
+                val = max(0.25, min(0.75, float(val)))
+            if field == "game_zoom" and val is not None:
+                val = max(1.0, min(1.5, float(val)))
+            plan[field] = val
+
+    if "transition" in studio_tl:
+        tr_val = str(studio_tl["transition"] or "none")
+        plan["transition"] = tr_val if tr_val in ("none", "fade") else "fade"
+
+    # Audio mix
+    mix = dict(plan.get("mix") or {})
+    if "normalize_audio" in studio_tl:
+        mix["normalize_audio"] = bool(studio_tl["normalize_audio"])
+    if "denoise_audio" in studio_tl:
+        mix["denoise_audio"] = bool(studio_tl["denoise_audio"])
+    if "volume_gain" in studio_tl and studio_tl["volume_gain"] is not None:
+        mix["volume_gain"] = max(0.1, min(2.0, float(studio_tl["volume_gain"])))
+    if "sfx_style" in studio_tl:
+        sfx = str(studio_tl["sfx_style"] or "none")
+        if sfx in ("whoosh", "pop", "impact", "riser", "ding"):
+            if not mix.get("cues"):
+                mix["cues"] = [dict(at=0.12, style=sfx)]
+            else:
+                mix["cues"][0]["style"] = sfx
+        elif sfx == "none" and len(mix.get("cues") or []) <= 1:
+            mix["cues"] = []
+    plan["mix"] = mix
+
+    # Banners & stickers from Studio -> unified layers (only if Studio explicitly sent them)
+    if "banners" in studio_tl or "stickers" in studio_tl:
+        total_dur = duration(plan["segments"])
+        handles = profile()
+        new_layers = []
+        valid_effects = {m["id"] for m in MOTION_EFFECTS}
+        saved_st = saved_assets()
+        for b in studio_tl.get("banners") or []:
+            preset_id = resolve_banner_preset(b.get("preset", ""))["id"] if b.get("preset") else None
+            if not preset_id or preset_id not in BANNER_PRESETS:
+                continue
+            plat = BANNER_PRESETS[preset_id]["platform"]
+            if not handles.get(HANDLES.get(plat, ""), "").strip():
+                warnings.append(f"Баннер {preset_id} пропущен: не указан ник {plat} в профиле")
+                continue
+            s0 = max(0.0, float(b.get("start_sec", 0.0)))
+            s1 = min(total_dur, s0 + max(0.25, float(b.get("duration_sec", total_dur))))
+            if s1 <= s0:
+                continue
+            anim = str(b.get("animation", "fade_in"))
+            if anim not in ANIMATIONS:
+                anim = "fade_in"
+            new_layers.append(dict(
+                kind="banner", preset=preset_id, animation=anim,
+                start=round(s0, 4), end=round(s1, 4),
+                x=max(0.0, min(1.0, float(b.get("x", 0.5)))),
+                y=max(0.0, min(1.0, float(b.get("y", 0.2)))),
+                scale=max(0.65, min(1.5, float(b.get("scale", 1.0)))),
+            ))
+        for st in studio_tl.get("stickers") or []:
+            sid = str(st.get("sticker_id") or "")
+            if sid not in STICKER_BY_ID and sid not in saved_st:
+                continue
+            s0 = max(0.0, float(st.get("delay", 0.0)))
+            s1 = min(total_dur, s0 + max(0.25, float(st.get("duration", total_dur))))
+            if s1 <= s0:
+                continue
+            eff = str(st.get("effect", "fade"))
+            if eff not in valid_effects:
+                eff = "fade"
+            new_layers.append(dict(
+                kind="sticker", preset=sid, animation=eff,
+                start=round(s0, 4), end=round(s1, 4),
+                x=max(0.0, min(1.0, float(st.get("x", 0.5)))),
+                y=max(0.0, min(1.0, float(st.get("y", 0.2)))),
+                scale=max(0.65, min(1.5, float(st.get("scale", 1.0)))),
+            ))
+        if new_layers and plan.get("rotate_banners") and any(l["kind"] == "banner" for l in new_layers):
+            plan["rotate_banners"] = False
+        plan["layers"] = new_layers
+
+    if source_duration and source_duration > 0:
+        plan = validate(plan, source_duration)
+    else:
+        plan = Plan.model_validate(plan).model_dump()
+
+    tl = dict(native_plan=plan, native_version=cur_ver + 1, **project_to_studio(plan))
+    for passthrough in ("template", "safe_zone_platform"):
+        if passthrough in studio_tl:
+            tl[passthrough] = studio_tl[passthrough]
+        elif passthrough in prev_tl:
+            tl[passthrough] = prev_tl[passthrough]
+    if legacy_backup is not None:
+        tl["legacy_backup"] = legacy_backup
+    return tl, warnings
+
+
 def summary(c):
     return dict(clip_id=c["id"], project_id=c["project_id"], title=c["title"],
                 version=version(c), legacy=not version(c))
@@ -273,10 +465,14 @@ def operate(store, project, c, name, args, transcript):
         plan.update(updates)
     plan = validate(plan, project["duration"])
     new = name in ("create_clip", "duplicate_clip")
-    tl = dict(native_plan=plan, native_version=1 if new else version(c)+1, **style_fields(plan))
+    tl = dict(native_plan=plan, native_version=1 if new else version(c)+1, **project_to_studio(plan))
+    if not new and c["timeline"].get("legacy_backup") is not None:
+        tl["legacy_backup"] = c["timeline"]["legacy_backup"]
     return summary(store.save_clip(project["id"], args["title"] if new else c["title"],
         min(s["start"] for s in plan["segments"]), max(s["end"] for s in plan["segments"]),
         layout=plan["layout"], aspect=plan["aspect"], clip_id=None if new else c["id"], timeline=tl,
+        export_path=None if new else c.get("export_path"),
+        thumbnail_path=None if new else c.get("thumbnail_path"),
         expected_version=None if new else version(c)))
 
 
@@ -297,7 +493,8 @@ def render_args(p, transcript):
             stickers.append(dict(**opts, sticker_id=layer["preset"], delay=layer["start"],
                                  duration=length, effect=layer["animation"]))
     words = words_for(p, transcript)
-    require(not p["add_subtitles"] or words or p["words"] == [], "unavailable",
+    has_transcript = bool(transcript.get("segments"))
+    require(not p["add_subtitles"] or words or p["words"] == [] or has_transcript, "unavailable",
             "Analyze speech, supply timed words or disable subtitles")
     h = p["highlight"]
     options = {k: p[k] for k in ("layout", "aspect", "subtitle_preset", "subtitle_scale", "rotate_banners",

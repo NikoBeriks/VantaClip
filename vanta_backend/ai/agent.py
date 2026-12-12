@@ -301,6 +301,54 @@ class VantaAgent:
                 layout=layout,
                 timeline=timeline,
             )
+            if is_versioned:
+                from ..native import editing as native_editing
+                merged_tl, _warnings = native_editing.merge_studio_edits(
+                    clip, start_t, end_t, aspect, layout, tl, float(proj.get("duration") or 0.0)
+                )
+                plan = merged_tl["native_plan"]
+                saved_clip = self.store.save_clip(
+                    project_id=proj["id"],
+                    clip_id=clip["id"],
+                    title=title,
+                    description=clip.get("description", ""),
+                    start_time=min(s["start"] for s in plan["segments"]),
+                    end_time=max(s["end"] for s in plan["segments"]),
+                    score=clip.get("score", 85.0),
+                    reasons=clip.get("reasons", []),
+                    aspect=plan["aspect"],
+                    layout=plan["layout"],
+                    timeline=merged_tl,
+                    export_path=clip.get("export_path"),
+                    thumbnail_path=clip.get("thumbnail_path"),
+                    expected_version=cur_ver,
+                )
+                opts = native_editing.render_args(plan, tr if plan["add_subtitles"] else {})
+                out_mp4 = EXPORTS_DIR / proj["id"] / f"{clip['id']}_{plan['aspect'].replace(':', 'x')}.mp4"
+                res = render_clip(
+                    video_path=Path(proj["video_path"]),
+                    out_mp4=out_mp4,
+                    use_nvenc=bool(self.settings.get("use_nvenc", True)),
+                    safe_zone_platform=safe_zone,
+                    game_hint=str(proj.get("game_hint", "auto")),
+                    clip_title=title,
+                    **opts,
+                )
+                thumb_path = EXPORTS_DIR / proj["id"] / f"{clip['id']}.jpg"
+                try:
+                    generate_clip_thumbnail(out_mp4, 1.5, title, thumb_path)
+                except Exception:
+                    thumb_path = None  # type: ignore[assignment]
+                new_ver = int(saved_clip["timeline"]["native_version"])
+                from ..core.jobs import _connect as _db_connect
+                with _db_connect(self.store.db_path) as db:
+                    db.execute(
+                        "UPDATE clips SET export_path=?, thumbnail_path=? WHERE id=? AND json_extract(timeline_json, '$.native_version')=?",
+                        (str(out_mp4), str(thumb_path) if thumb_path else saved_clip.get("thumbnail_path"), clip["id"], new_ver),
+                    )
+                qc = verify_clip_quality(out_mp4)
+                return {"clip_id": clip["id"], "version": new_ver, "export_path": str(out_mp4), "encoder": res["encoder"], "qc": qc}
+
             out_mp4 = EXPORTS_DIR / proj["id"] / f"{clip['id']}_{aspect.replace(':', 'x')}.mp4"
             res = render_clip(
                 video_path=Path(proj["video_path"]),
@@ -360,8 +408,8 @@ class VantaAgent:
                 return {"error": "Project or video missing"}
             tr = self._load_transcript(proj)
             tl = dict(clip.get("timeline") or {})
-            if tl.get("native_version"):
-                raise ValueError("Versioned clip: use MCP edits")
+            is_versioned = bool(tl.get("native_version"))
+            cur_ver = int(tl.get("native_version") or 0)
 
             title = args.get("title") or clip["title"]
             start_t = float(args["start_time"]) if args.get("start_time") is not None else float(clip["start_time"])
@@ -451,6 +499,54 @@ class VantaAgent:
                     "safe_zone_platform": safe_zone,
                 }
             )
+            if is_versioned:
+                from ..native import editing as native_editing
+                merged_tl, _warnings = native_editing.merge_studio_edits(
+                    clip, start_t, end_t, aspect, layout, tl, float(proj.get("duration") or 0.0)
+                )
+                plan = merged_tl["native_plan"]
+                saved_clip = self.store.save_clip(
+                    project_id=proj["id"],
+                    clip_id=clip["id"],
+                    title=title,
+                    description=clip.get("description", ""),
+                    start_time=min(s["start"] for s in plan["segments"]),
+                    end_time=max(s["end"] for s in plan["segments"]),
+                    score=clip.get("score", 85.0),
+                    reasons=clip.get("reasons", []),
+                    aspect=plan["aspect"],
+                    layout=plan["layout"],
+                    timeline=merged_tl,
+                    export_path=clip.get("export_path"),
+                    thumbnail_path=clip.get("thumbnail_path"),
+                    expected_version=cur_ver,
+                )
+                opts = native_editing.render_args(plan, tr if plan["add_subtitles"] else {})
+                out_mp4 = EXPORTS_DIR / proj["id"] / f"{clip['id']}_{plan['aspect'].replace(':', 'x')}.mp4"
+                res = render_clip(
+                    video_path=Path(proj["video_path"]),
+                    out_mp4=out_mp4,
+                    use_nvenc=bool(self.settings.get("use_nvenc", True)),
+                    safe_zone_platform=safe_zone,
+                    game_hint=str(proj.get("game_hint", "auto")),
+                    clip_title=title,
+                    **opts,
+                )
+                thumb_path = EXPORTS_DIR / proj["id"] / f"{clip['id']}.jpg"
+                try:
+                    generate_clip_thumbnail(out_mp4, 1.5, title, thumb_path)
+                except Exception:
+                    thumb_path = None  # type: ignore[assignment]
+                new_ver = int(saved_clip["timeline"]["native_version"])
+                from ..core.jobs import _connect as _db_connect
+                with _db_connect(self.store.db_path) as db:
+                    db.execute(
+                        "UPDATE clips SET export_path=?, thumbnail_path=? WHERE id=? AND json_extract(timeline_json, '$.native_version')=?",
+                        (str(out_mp4), str(thumb_path) if thumb_path else saved_clip.get("thumbnail_path"), clip["id"], new_ver),
+                    )
+                qc = verify_clip_quality(out_mp4)
+                return {"clip_id": clip["id"], "version": new_ver, "export_path": str(out_mp4), "encoder": res["encoder"], "qc": qc}
+
             out_mp4 = EXPORTS_DIR / proj["id"] / f"{clip['id']}_{aspect.replace(':', 'x')}.mp4"
             res = render_clip(
                 video_path=Path(proj["video_path"]),

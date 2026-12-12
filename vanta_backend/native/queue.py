@@ -291,8 +291,8 @@ class Queue:
             db.execute("INSERT INTO native_renders VALUES(?,?,?,?,?,?,?)",
                        (rid, p["id"], c["id"], editing.version(c), int(preview), json.dumps(meta), time.time()))
             if not preview:
-                db.execute("UPDATE clips SET export_path=? WHERE id=? AND timeline_json=?",
-                           (str(out), c["id"], json.dumps(c["timeline"], ensure_ascii=False)))
+                db.execute("UPDATE clips SET export_path=? WHERE id=? AND json_extract(timeline_json, '$.native_version')=?",
+                           (str(out), c["id"], editing.version(c)))
             db.execute("UPDATE jobs SET checkpoint_json=? WHERE id=?", (json.dumps(cp), jid))
 
     def inspect(self, name, rid):

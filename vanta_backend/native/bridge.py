@@ -84,7 +84,12 @@ def connect(port=0, headless=False):
                 args = [sys.executable, "-E", str(BASE_DIR / "vanta.py"), "--worker", "--port", str(port)]
                 if headless:
                     args.append("--headless")
-                process = subprocess.Popen(args, cwd=BASE_DIR, creationflags=flags,
+                env = os.environ.copy()
+                sys_drive = env.get("SYSTEMDRIVE", "C:")
+                env.setdefault("PROGRAMFILES", f"{sys_drive}\\Program Files")
+                env.setdefault("PROGRAMW6432", f"{sys_drive}\\Program Files")
+                env.setdefault("WINDIR", env.get("SYSTEMROOT", f"{sys_drive}\\Windows"))
+                process = subprocess.Popen(args, cwd=BASE_DIR, env=env, creationflags=flags,
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(.25)
     raise OSError("Backend unavailable")

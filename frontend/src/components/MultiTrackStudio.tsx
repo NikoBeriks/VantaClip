@@ -77,6 +77,7 @@ function makeDefaultLayer(role: string, text: string, y = 0.14): OverlayLayer {
 export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Props) {
   const [clips, setClips] = useState<ClipItem[]>([])
   const [activeClipId, setActiveClipId] = useState<string | null>(null)
+  const [activeVersion, setActiveVersion] = useState<number | null>(null)
   const [templates, setTemplates] = useState<UserTemplate[]>([])
   const [profile, setProfile] = useState<StreamerProfile | null>(null)
   const [meta, setMeta] = useState<any>(null)
@@ -132,6 +133,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
   const applyClipToEditor = (c: ClipItem, fallbackVideo?: string | null) => {
     const tl = c.timeline || {}
     setActiveClipId(c.id)
+    setActiveVersion(typeof tl.native_version === 'number' ? tl.native_version : null)
     setState({
       title: c.title,
       start_time: c.start_time,
@@ -152,6 +154,9 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
       banners: Array.isArray(tl.banners) ? tl.banners : [],
       stickers: Array.isArray(tl.stickers) ? tl.stickers : [],
       cut_ranges: Array.isArray(tl.cut_ranges) ? tl.cut_ranges : [],
+      cam1_crop: tl.cam1_crop || undefined,
+      cam2_crop: tl.cam2_crop || undefined,
+      custom_regions: Array.isArray(tl.custom_regions) ? tl.custom_regions : undefined,
     })
     setRemoveSilence(Boolean(tl.remove_silence))
     setAddSubtitles(tl.add_subtitles !== false)
@@ -348,6 +353,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
       const saved = await api.saveClip({
         project_id: pid,
         clip_id: activeClipId,
+        expected_version: activeVersion,
         title: state.title,
         start_time: state.start_time,
         end_time: state.end_time,
@@ -367,6 +373,9 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
           banners: state.banners,
           stickers: state.stickers,
           split_ratio: state.split_ratio,
+          cam1_crop: state.cam1_crop,
+          cam2_crop: state.cam2_crop,
+          custom_regions: state.custom_regions,
           cut_ranges: state.cut_ranges,
           remove_silence: removeSilence,
           add_subtitles: addSubtitles,
@@ -375,6 +384,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
       })
       const cid = saved.clip.id
       setActiveClipId(cid)
+      setActiveVersion(typeof saved.clip.timeline?.native_version === 'number' ? saved.clip.timeline.native_version : null)
       const res = await api.renderClip(cid, {
         aspect: state.aspect,
         layout: state.layout,

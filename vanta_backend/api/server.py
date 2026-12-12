@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from ..native import bridge, gateway
+from ..native import bridge, editing, gateway
 from ..native.contract import Fault
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -438,6 +438,7 @@ class ClipSaveRequest(BaseModel):
     aspect: str = "9:16"
     layout: str = "split"
     timeline: dict[str, Any] = Field(default_factory=dict)
+    expected_version: int | None = None
 
 
 class RenderRequest(BaseModel):
@@ -785,8 +786,41 @@ def intelligence_status_ep() -> dict[str, Any]:
 @app.post("/api/clips")
 def save_clip_ep(req: ClipSaveRequest) -> dict[str, Any]:
     existing = store.get_clip(req.clip_id) if req.clip_id else None
-    if any(k.startswith("native_") for k in req.timeline) or existing and existing["timeline"].get("native_version"):
-        raise HTTPException(409, "Versioned clip: duplicate in Studio or use MCP")
+    if any(k.startswith("native_") for k in req.timeline):
+        raise HTTPException(409, "Reserved native_ timeline keys cannot be written directly")
+    warnings: list[str] = []
+    if existing and existing["timeline"].get("native_version"):
+        cur_ver = int(existing["timeline"]["native_version"])
+        if req.expected_version is not None and req.expected_version != cur_ver:
+            raise HTTPException(409, f"version_conflict: expected {req.expected_version}, current {cur_ver}")
+        proj = store.get_project(existing["project_id"])
+        src_dur = float(proj["duration"]) if proj and proj.get("duration") else 0.0
+        try:
+            merged_tl, warnings = editing.merge_studio_edits(
+                existing, req.start_time, req.end_time, req.aspect, req.layout, req.timeline, src_dur
+            )
+            plan = merged_tl["native_plan"]
+            clip = store.save_clip(
+                project_id=existing["project_id"],
+                clip_id=existing["id"],
+                title=req.title,
+                description=req.description or existing.get("description", ""),
+                start_time=min(s["start"] for s in plan["segments"]),
+                end_time=max(s["end"] for s in plan["segments"]),
+                score=existing.get("score", 0.0),
+                reasons=existing.get("reasons", []),
+                aspect=plan["aspect"],
+                layout=plan["layout"],
+                timeline=merged_tl,
+                export_path=existing.get("export_path"),
+                thumbnail_path=existing.get("thumbnail_path"),
+                expected_version=cur_ver,
+            )
+        except Fault as exc:
+            raise HTTPException(400, f"{exc.code}: {exc.hint}") from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"clip": clip, "warnings": warnings}
     clip = store.save_clip(
         project_id=req.project_id,
         clip_id=req.clip_id,
@@ -798,15 +832,13 @@ def save_clip_ep(req: ClipSaveRequest) -> dict[str, Any]:
         layout=req.layout,
         timeline=req.timeline,
     )
-    return {"clip": clip}
+    return {"clip": clip, "warnings": warnings}
 
 
 @app.post("/api/clips/{clip_id}/render")
 @serialized
 def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     clip = store.get_clip(clip_id)
-    if clip and clip["timeline"].get("native_version"):
-        raise HTTPException(409, "Versioned clip: use MCP render_clip")
     if not clip:
         raise HTTPException(404, "Clip not found")
     proj = store.get_project(clip["project_id"])
@@ -814,6 +846,53 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
         raise HTTPException(404, "Source video missing")
     tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") else {"segments": []}
     tl_existing = dict(clip.get("timeline") or {})
+    if tl_existing.get("native_version"):
+        cur_ver = int(tl_existing["native_version"])
+        plan = editing.validate(editing.read_plan(clip), float(proj.get("duration") or 0.0))
+        opts = editing.render_args(plan, tr if plan["add_subtitles"] else {})
+        rid = uuid.uuid4().hex[:12]
+        folder = EXPORTS_DIR / "native" / rid
+        folder.mkdir(parents=True, exist_ok=True)
+        out_mp4 = folder / "clip.mp4"
+        res = render_clip(
+            video_path=Path(proj["video_path"]),
+            out_mp4=out_mp4,
+            use_nvenc=bool(load_settings().get("use_nvenc", True)),
+            safe_zone_platform=req.safe_zone_platform,
+            game_hint=str(proj.get("game_hint", "auto")),
+            clip_title=clip["title"],
+            **opts,
+        )
+        caption = folder / ".work_clip" / "captions.ass"
+        if caption.is_file():
+            shutil.copyfile(caption, folder / "clip.ass")
+        thumb_path = EXPORTS_DIR / proj["id"] / f"{clip_id}.jpg"
+        try:
+            generate_clip_thumbnail(out_mp4, 1.5, clip["title"], thumb_path)
+        except Exception:
+            thumb_path = None  # type: ignore[assignment]
+        res_meta = dict(res)
+        res_meta.pop("export_path", None)
+        res_meta["planned_duration"] = editing.duration(plan["segments"])
+        res_meta["output_start"] = 0
+        from ..core.jobs import _connect as _db_connect
+        with _db_connect(store.db_path) as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS native_renders (
+                    id TEXT PRIMARY KEY, project_id TEXT, clip_id TEXT, version INTEGER,
+                    preview INTEGER, meta TEXT, created REAL)"""
+            )
+            db.execute(
+                "INSERT INTO native_renders VALUES(?,?,?,?,?,?,?)",
+                (rid, proj["id"], clip_id, cur_ver, 0, json.dumps(res_meta), time.time()),
+            )
+            db.execute(
+                "UPDATE clips SET export_path=?, thumbnail_path=? WHERE id=? AND json_extract(timeline_json, '$.native_version')=?",
+                (str(out_mp4), str(thumb_path) if thumb_path else clip.get("thumbnail_path"), clip_id, cur_ver),
+            )
+        updated = store.get_clip(clip_id) or clip
+        qc = verify_clip_quality(out_mp4)
+        return {"clip": updated, "render": res, "qc": qc, "render_id": rid}
     eff_overlays = req.overlays if req.overlays is not None else tl_existing.get("overlays")
     eff_banners = req.banners if req.banners is not None else tl_existing.get("banners")
     eff_stickers = req.stickers if req.stickers is not None else tl_existing.get("stickers")

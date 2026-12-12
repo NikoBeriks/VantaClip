@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -27,7 +28,7 @@ def local(value):
     for item in [*reversed(p.parents), p]:
         if item.name:
             require(not re.search(r'[:*?"<>|\x00-\x1f]', item.name) and not item.name.endswith((" ", "."))
-                    and not item.is_reserved(), "invalid_path")
+                    and not os.path.isreserved(str(item)), "invalid_path")
         try:
             attrs = item.lstat()
         except FileNotFoundError:

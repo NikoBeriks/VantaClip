@@ -9,6 +9,7 @@ import gc
 import os
 import site
 import subprocess
+import sys
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -22,6 +23,9 @@ def register_cuda_dlls() -> None:
     if os.name != "nt":
         return
     roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+    base_sp = str(Path(sys.base_prefix) / "Lib" / "site-packages")
+    if base_sp not in roots:
+        roots.append(base_sp)
     for root in roots:
         nvidia_dir = Path(root) / "nvidia"
         if nvidia_dir.is_dir():
@@ -93,12 +97,19 @@ class SequentialGPUSession:
 
 def _query_nvidia_smi() -> tuple[str, int, int, str, int, int] | None:
     try:
+        env = os.environ.copy()
+        if os.name == "nt":
+            sys_drive = env.get("SYSTEMDRIVE", "C:")
+            env.setdefault("PROGRAMFILES", f"{sys_drive}\\Program Files")
+            env.setdefault("PROGRAMW6432", f"{sys_drive}\\Program Files")
+            env.setdefault("WINDIR", env.get("SYSTEMROOT", f"{sys_drive}\\Windows"))
         out = subprocess.check_output(
             [
                 "nvidia-smi",
                 "--query-gpu=name,memory.total,memory.free,driver_version,temperature.gpu,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
+            env=env,
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=5,
