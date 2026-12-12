@@ -1,0 +1,19 @@
+{
+  "SKILL.md": "7d9284a87d06628030bd6ca29f97b297cc1413f6d4859e5ab0be723b80ac9f41",
+  "module-registry.json": "4132fbde4c1cc79195aa10447b6f07378aafdd197c6ef0f714f128ea933dc89e",
+  "references/01-highlights.md": "8378568d91bbc46f282baa085cc4ea0579989d3be1aa811df33d70409c4f0472",
+  "references/02-comedy.md": "86b7b3fc4d2794ddb8768841d7f5f722fe48f43e3eda632220e69ced6f95bbc5",
+  "references/03-story.md": "34b42abb82942187ae7ca7cc6cb92c5fb182e9e0171929b6e58545d7a60e12ca",
+  "references/04-retention.md": "f93c0f182390279b7560e8d964e94a8026ed4d2f57b9eedf75f7144914f884f7",
+  "references/05-editing.md": "78b02eca93545faab2cd1f63f972f38e3a9be724c2924e0644c739aafdd0b5b6",
+  "references/06-framing.md": "a3d3c235440867f9682004e118452b026db633357aba2bcf9c8e664c6410159b",
+  "references/07-captions.md": "75db0f897e48fea44de1e6f43b45cab5fd6d9308258eecc56bd550b246f4b0bf",
+  "references/08-motion.md": "e3e2a2850eced8201550581b2c02438b80d22f493bebdcad3bfc1f2f91d814a5",
+  "references/09-audio.md": "f290e9819d8219118022bbb3f9644cbe3512d96ba81373c5e04d8502ee13e64a",
+  "references/10-branding.md": "2b740aa1831d41d4da6b79fed1e76a229ae06c7f3f2def539cf433c353d12e05",
+  "references/11-quality.md": "cbb4a9d916e59ed04029677f4773560079f2c3f990aadd35a2ea866457a91b1b",
+  "references/12-correction.md": "332e99be5d56596837183c8b6fff8f740b219347e9e7b37db40716af5b8ea3ee",
+  "references/acceptance.md": "4d2df65e3d1bdc4b6b22d549dd2e32a1c153423a626e131e462fa9b01567a212",
+  "references/runtime-contract.md": "52dea9f564f20c19f238d4309f125461f22463710d9e4013470a0c15d77438ae",
+  "schemas/clip-plan.schema.json": "1569bc1a0a96f6029fa3a13268648eff3b5c6640c041b6e855e32a264aedc45b"
+}

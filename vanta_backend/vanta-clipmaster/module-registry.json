@@ -1,0 +1,92 @@
+{
+  "version": "1.3.0-dev",
+  "always": [
+    "highlight",
+    "story",
+    "editing",
+    "quality",
+    "correction"
+  ],
+  "modules": [
+    {
+      "id": "highlight",
+      "file": "references/01-highlights.md",
+      "depends_on": []
+    },
+    {
+      "id": "comedy",
+      "file": "references/02-comedy.md",
+      "depends_on": [
+        "highlight",
+        "story"
+      ]
+    },
+    {
+      "id": "story",
+      "file": "references/03-story.md",
+      "depends_on": []
+    },
+    {
+      "id": "retention",
+      "file": "references/04-retention.md",
+      "depends_on": [
+        "story"
+      ]
+    },
+    {
+      "id": "editing",
+      "file": "references/05-editing.md",
+      "depends_on": []
+    },
+    {
+      "id": "framing",
+      "file": "references/06-framing.md",
+      "depends_on": [
+        "editing"
+      ]
+    },
+    {
+      "id": "captions",
+      "file": "references/07-captions.md",
+      "depends_on": [
+        "editing"
+      ]
+    },
+    {
+      "id": "motion",
+      "file": "references/08-motion.md",
+      "depends_on": [
+        "editing",
+        "framing"
+      ]
+    },
+    {
+      "id": "audio",
+      "file": "references/09-audio.md",
+      "depends_on": [
+        "editing"
+      ]
+    },
+    {
+      "id": "branding",
+      "file": "references/10-branding.md",
+      "depends_on": [
+        "framing"
+      ]
+    },
+    {
+      "id": "quality",
+      "file": "references/11-quality.md",
+      "depends_on": [
+        "editing"
+      ]
+    },
+    {
+      "id": "correction",
+      "file": "references/12-correction.md",
+      "depends_on": [
+        "quality"
+      ]
+    }
+  ]
+}

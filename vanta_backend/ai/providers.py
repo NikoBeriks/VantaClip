@@ -87,6 +87,7 @@ class LLMConfig:
     model: str
     base_url: str
     free_only: bool = True
+    strict_route: bool = False
 
 
 def _load_json_safe(path: Path) -> dict[str, Any]:
@@ -246,7 +247,7 @@ class UnifiedLLMClient:
         }
         if self.cfg.provider in key_map:
             s_name, env_name = key_map[self.cfg.provider]
-            return self.secrets.get_secret(s_name, env_fallback=env_name)
+            return self.secrets.get_secret(s_name, env_fallback=None if self.cfg.strict_route else env_name)
         return None
 
     def is_available(self) -> tuple[bool, str]:
@@ -305,7 +306,7 @@ class UnifiedLLMClient:
             elif prov == "openrouter":
                 # OpenRouter /models is public and includes exact pricing & input_modalities
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-                with httpx.Client(timeout=10.0) as client:
+                with httpx.Client(timeout=10.0, trust_env=not self.cfg.strict_route) as client:
                     r = client.get(f"{self.cfg.base_url.rstrip('/')}/models", headers=headers)
                     if r.status_code == 200:
                         raw_models = r.json().get("data") or []
@@ -324,6 +325,7 @@ class UnifiedLLMClient:
                                 "ok": bool(api_key),
                                 "live": True,
                                 "models": ordered[:40],
+                                "context_lengths": {m["id"]: m.get("context_length") for m in free_objs},
                                 "multimodal_models": mm[:20],
                                 "recommended_free_model": best,
                                 "free_verified": True,
@@ -517,6 +519,8 @@ class UnifiedLLMClient:
                     f"Исчерпана бесплатная квота {prov}/{self.cfg.model} (HTTP 429). Прогресс сохранён; можно продолжить через {retry_s} с или переключиться на локальный режим.",
                     retry_after_sec=retry_s,
                 ) from None
+            if self.cfg.strict_route and exc.response.status_code == 503:
+                raise
             safe_msg = redact_secret(str(exc), api_key)
             raise RuntimeError(f"LLM call failed ({prov}): {safe_msg}") from None
         except Exception as exc:
@@ -558,16 +562,20 @@ class UnifiedLLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if self.cfg.strict_route and self.cfg.provider == "openrouter":
+            payload["provider"] = {"allow_fallbacks": False, "max_price": {"prompt": 0, "completion": 0}}
         if json_mode and not tools:
             payload["response_format"] = {"type": "json_object"}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        with httpx.Client(timeout=75.0) as client:
+        with httpx.Client(timeout=75.0, trust_env=not self.cfg.strict_route) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
+        if self.cfg.strict_route and data.get("model") != self.cfg.model:
+            raise RuntimeError("model_mismatch")
 
         choice = data["choices"][0]["message"]
         tcalls = []
@@ -581,6 +589,7 @@ class UnifiedLLMClient:
             tcalls.append({"id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": args})
         return {
             "content": choice.get("content") or "",
+            **({"usage": data.get("usage")} if self.cfg.strict_route else {}),
             "tool_calls": tcalls,
             "provider": self.cfg.provider,
             "model": self.cfg.model,

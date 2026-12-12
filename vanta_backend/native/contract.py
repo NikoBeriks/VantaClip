@@ -137,6 +137,35 @@ class Target(Model):
     expected_version: Version
 
 
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class Selection(Model):
+    project_id: ProjectId
+    clip_id: Id | None = None
+    operation: Literal["discover", "plan", "qc"] = "plan"
+    start_ms: Annotated[int, Field(ge=0, le=604800000)] = 0
+    seconds: Annotated[int, Field(ge=1, le=120)] = 60
+    aspect: Literal["9:16", "16:9", "1:1"] = "9:16"
+    comedy: bool = True
+    captions: bool = True
+    motion: bool = False
+    brand: bool = False
+    webcam: Literal["present", "absent", "unknown"] = "unknown"
+
+
+class Proposal(Model):
+    selection: Selection
+    snapshot: Digest
+    idempotency_key: Key
+    clip_plan: dict
+
+
+class SkillRead(Model):
+    selection: Selection | None = None
+    proposal: Proposal | None = None
+
+
 TOOLS = {}
 
 
@@ -159,7 +188,8 @@ frames = dict(times=Annotated[list[Sec], Field(min_length=1, max_length=9)])
 moment = dict(**project, moment_index=Index)
 compare = dict(**project, indices=Annotated[list[Index], Field(min_length=2, max_length=8)])
 register("get_app_status get_server_info", "Backend version, negotiated protocol and session state.")
-register("list_capabilities", "Tool grants, limits and supported layouts.")
+register("list_capabilities", "Tool grants and limits. clipmaster={} reads full Skill, selection reads context, proposal validates without writing.",
+         clipmaster=(SkillRead | None, None))
 register("get_resource_usage", "Current RAM and GPU telemetry.")
 register("list_projects", "Page through project summaries.", **page)
 register("get_project get_project_assets get_project_state", "Project metadata, available assets and clip revisions.", **project, **page)
@@ -197,8 +227,9 @@ register("set_game_crop", "Normalized source region.", "Edit", **edit, crop=Crop
 register("set_camera_crop", "Normalized camera region.", "Edit", **edit, camera=Literal[1, 2], crop=Crop | None)
 register("set_dynamic_framing", "Shots must cover the output continuously.", "Edit", **edit, framing=Framing)
 register("set_export_format", "Set canvas ratio.", "Edit", **edit, aspect=Aspect)
-register("apply_director_plan", "Atomic replacement. Supply one of plan (v1) or moment_index (stored AI Director composition).",
-         "Edit", **edit, plan=(Plan | None, None), moment_index=(Index | None, None))
+register("apply_director_plan", "Atomic replacement. Supply exactly one of plan (v1), moment_index or clipmaster (current list_capabilities snapshot).",
+         "Edit", **edit, plan=(Plan | None, None), moment_index=(Index | None, None),
+         clipmaster=(Proposal | None, None))
 register("list_caption_styles list_banner_presets list_motion_presets", "Read built-in studio catalog.")
 register("set_caption_style", "Use a catalog style.", "Edit", **edit, subtitle_preset=Key, subtitle_scale=(Scale, 1))
 register("edit_captions", "Replace timed words in output seconds. Null restores source.", "Edit", **edit, words=Words | None)

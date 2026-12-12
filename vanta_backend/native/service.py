@@ -11,7 +11,7 @@ import time
 
 from pydantic import ValidationError, Field
 
-from . import editing, media
+from . import editing, media, clipmaster
 from .bridge import atomic, configs
 from .contract import Model, TOOLS, ROLES, Fault, require
 from .queue import Queue, status
@@ -94,7 +94,11 @@ class Service:
             pass
         self.client_tokens = _load_or_init_client_tokens(CLIENT_TOKENS_PATH)
         self.queue = Queue(self)
+        from ..ai.clipmaster import Runs
+        self.clipmaster_runs = Runs(self)
         with _connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS clipmaster_edits (
+                key TEXT PRIMARY KEY, digest TEXT, result TEXT, clip_id TEXT, previous TEXT)""")
             db.execute("CREATE TABLE IF NOT EXISTS native_history (ts REAL, session TEXT, tool TEXT, outcome TEXT)")
 
     def _effective_clients(self) -> dict[str, ClientPolicy]:
@@ -224,7 +228,11 @@ class Service:
             data = self.dispatch(name, a, client_id=client_id)
             self.authorize(name, client_id)
             images = data.pop("_images", [])
+            # Restore only verified store content after the generic 2048-character media scrub.
+            trusted = data.pop("_trusted_skill", None) if name == "list_capabilities" else None
             result = {"data": clean(data)}
+            if trusted:
+                result["data"]["clipmaster"]["skill"] = trusted
             require(len(json.dumps(result, ensure_ascii=False).encode()) <= 450000, "result_too_large",
                     "Reduce page size or narrow time range")
             if images:
@@ -258,9 +266,16 @@ class Service:
                         worker_limit=1, backend="online",
                         client=client_id if client_id in KNOWN_CLIENTS else "unauthenticated")
         if name == "list_capabilities":
+            if a.get("clipmaster") is not None:
+                cm = clipmaster.read(self, a["clipmaster"])
+                if not any(a["clipmaster"].values()):
+                    cm = {"skill": cm}
+                return dict(clipmaster=cm, _trusted_skill=cm.pop("skill", None), tools=self.capabilities(client_id))
             return dict(tools=self.capabilities(client_id), layouts=list(LAYOUT_BY_ID), aspects=list(api.EXPORT_FORMATS),
                         max_clip_seconds=300, max_frames=9, schema_version=1,
                         client=client_id if client_id in KNOWN_CLIENTS else "unauthenticated")
+        if name == "apply_director_plan" and a.get("clipmaster"):
+            return clipmaster.apply(self, a, client_id or "legacy", lambda: self.authorize(name, client_id))
         if name == "get_resource_usage":
             return api.get_system_status().to_dict()
         if name == "get_operation_history":
@@ -280,6 +295,9 @@ class Service:
                 j = self.store.get_job(a["job_id"])
                 require(j, "not_found")
                 return status(j, name == "get_job_result")
+            job = self.store.get_job(a["job_id"])
+            require(job and job["kind"].startswith("mcp:"), "desktop_job", "Use desktop controls")
+            require(job["checkpoint"].get("client_id") == client_id, "permission_denied")
             return self.queue.control(name, a["job_id"], client_id=client_id)
         if "idempotency_key" in a:
             return self.queue.submit(name, a, client_id=client_id)

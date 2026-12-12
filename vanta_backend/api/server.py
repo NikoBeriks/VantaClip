@@ -16,6 +16,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from ..native import bridge, editing, gateway
+from .clipmaster import router as clipmaster_router
 from ..native.contract import Fault
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -412,6 +413,7 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=_lifespan)
 gateway.install(app)
+app.include_router(clipmaster_router)
 
 
 def native_control(action, jid):
@@ -852,6 +854,12 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") else {"segments": []}
     tl_existing = dict(clip.get("timeline") or {})
     if tl_existing.get("native_version"):
+        if tl_existing.get("native_clipmaster"):
+            from ..native.clipmaster import preflight
+            try:
+                preflight(app.state.gateway.service, proj, clip)
+            except Fault as exc:
+                raise HTTPException(409, exc.code) from None
         cur_ver = int(tl_existing["native_version"])
         plan = editing.validate(editing.read_plan(clip), float(proj.get("duration") or 0.0))
         opts = editing.render_args(plan, tr if plan["add_subtitles"] else {})
@@ -877,6 +885,9 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
         except Exception:
             thumb_path = None  # type: ignore[assignment]
         res_meta = dict(res)
+        if tl_existing.get("native_clipmaster"):
+            res_meta["clipmaster"] = dict(snapshot=tl_existing["native_clipmaster"]["snapshot"],
+                                          status="needs_review", visual="unknown", audio="unknown")
         res_meta.pop("export_path", None)
         res_meta["planned_duration"] = editing.duration(plan["segments"])
         res_meta["output_start"] = 0

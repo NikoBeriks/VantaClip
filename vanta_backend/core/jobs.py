@@ -323,12 +323,19 @@ class JobStore:
                   reasons: list[str] | None = None, aspect: str = "9:16", layout: str = "split",
                   description: str = "", timeline: dict | None = None, export_path: str | None = None,
                   thumbnail_path: str | None = None, clip_id: str | None = None,
-                  expected_version: int | None = None) -> dict[str, Any]:
+                  expected_version: int | None = None, edit_receipt=None) -> dict[str, Any]:
         cid = clip_id or uuid.uuid4().hex[:12]
         now = time.time()
         with _DB_LOCK, _connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT timeline_json FROM clips WHERE id=?", (cid,)).fetchone()
+            if edit_receipt:
+                if bool(row) != bool(clip_id):
+                    raise ValueError("Clip identity conflict")
+                key, fingerprint, result = edit_receipt
+                receipt = json.dumps(dict(result, clip_id=cid))
+                conn.execute("INSERT INTO clipmaster_edits VALUES(?,?,?,?,?)",
+                             (key, fingerprint, receipt, cid, row[0] if row else None))
             current = json.loads(row[0]).get("native_version") if row else None
             if current != expected_version or (row and not clip_id):
                 raise ValueError("Clip revision conflict")

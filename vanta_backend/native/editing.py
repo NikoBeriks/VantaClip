@@ -398,7 +398,7 @@ def summary(c):
                 version=version(c), legacy=not version(c))
 
 
-def operate(store, project, c, name, args, transcript):
+def operate(store, project, c, name, args, transcript, receipt=None):
     if name == "create_clip":
         plan = Plan(segments=[dict(start=args["start"], end=args["end"])]).model_dump()
     else:
@@ -466,6 +466,8 @@ def operate(store, project, c, name, args, transcript):
     plan = validate(plan, project["duration"])
     new = name in ("create_clip", "duplicate_clip")
     tl = dict(native_plan=plan, native_version=1 if new else version(c)+1, **project_to_studio(plan))
+    if receipt and not new:
+        tl["native_clipmaster"] = receipt[3]
     if not new and c["timeline"].get("legacy_backup") is not None:
         tl["legacy_backup"] = c["timeline"]["legacy_backup"]
     return summary(store.save_clip(project["id"], args["title"] if new else c["title"],
@@ -473,7 +475,7 @@ def operate(store, project, c, name, args, transcript):
         layout=plan["layout"], aspect=plan["aspect"], clip_id=None if new else c["id"], timeline=tl,
         export_path=None if new else c.get("export_path"),
         thumbnail_path=None if new else c.get("thumbnail_path"),
-        expected_version=None if new else version(c)))
+        expected_version=None if new else version(c), edit_receipt=receipt[:3] if receipt else None))
 
 
 def render_args(p, transcript):

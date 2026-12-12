@@ -11,7 +11,7 @@ from ..core.jobs import JobCancelledError, _connect
 from ..video.subtitles import verify_audio_subtitle_sync
 from ..video.visual_qc import run_visual_qc_v2
 from ..video.renderer import ASPECT_DIMENSIONS
-from . import editing, media
+from . import editing, media, clipmaster
 from .bridge import atomic
 from .contract import require, Fault, TOOLS
 
@@ -182,10 +182,18 @@ class Queue:
         require(len({c["project_id"] for c in clips}) == 1 and len({c["id"] for c in clips}) == len(clips))
         return clips
 
+    def _authorize_job(self, name, actor):
+        # Reserved internal actor. authenticate_client can only return known MCP IDs.
+        if actor == "desktop_clipmaster":
+            require(name in ("render_preview", "render_clip", "run_visual_qc", "verify_subtitle_sync"),
+                    "permission_denied")
+        else:
+            self.service.authorize(name, actor)
+
     def submit(self, name, args, client_id=None):
         a = dict(args)
         key = a.pop("idempotency_key")
-        digest = hashlib.sha256(json.dumps([name, a], sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([name, a, client_id] if client_id else [name, a], sort_keys=True).encode()).hexdigest()
         with self.lock, _connect() as db:
             db.execute("BEGIN IMMEDIATE")
             prior = db.execute("SELECT * FROM native_keys WHERE key=?", (key,)).fetchone()
@@ -244,11 +252,12 @@ class Queue:
         with self.lock:
             j = self.store.get_job(jid)
             require(j and j["kind"].startswith("mcp:"), "desktop_job", "Use desktop controls")
+            require(client_id is None or j["checkpoint"].get("client_id") == client_id, "permission_denied")
             s = j["status"]
             if action == "resume_job":
                 require(s in ("paused", "interrupted", "failed"), "invalid_state")
                 eff_client = client_id if client_id is not None else j["checkpoint"].get("client_id")
-                self.service.authorize(j["kind"][4:], eff_client)
+                self._authorize_job(j["kind"][4:], eff_client)
                 with _connect() as db:
                     require(not db.execute("""SELECT id FROM jobs WHERE project_id=? AND id<>?
                         AND status IN ('queued','running')""", (j["project_id"], jid)).fetchone(), "project_busy")
@@ -289,11 +298,11 @@ class Queue:
         def step(stage, progress):
             with self.lock:
                 require(not cancel_event.is_set() and self.store.get_job(jid)["stage"] != "cancelling", "cancelled")
-                self.service.authorize(name, job_client)
+                self._authorize_job(name, job_client)
                 self.store.update_job(jid, stage=stage, progress=round(progress, 4), checkpoint=cp)
 
         try:
-            self.service.authorize(name, job_client)
+            self._authorize_job(name, job_client)
             TOOLS[name][0].model_validate(dict(a, idempotency_key="stored"))
             hw = self.api.get_system_status()
             require(hw.ram_available_gb >= 2, "low_ram")
@@ -390,6 +399,7 @@ class Queue:
         return dict(project_id=p["id"], count=len(analysis["moments"]), engine=analysis["engine_version"])
 
     def export(self, p, c, a, preview, cp, jid, cancel_event=None):
+        clipmaster.preflight(self.service, p, c, preview)
         plan = editing.validate(editing.read_plan(c), p["duration"])
         if preview:
             editing.trim(plan, a["start"], min(a["start"]+a["seconds"], editing.duration(plan["segments"])))
@@ -408,6 +418,11 @@ class Queue:
                 video, out_mp4=out, use_nvenc=True, game_hint=p["game_hint"] or "auto",
                 cancel_event=cancel_event, **opts
             )
+            require(not cancel_event or not cancel_event.is_set(), "cancelled")
+            if c["timeline"].get("native_clipmaster"):
+                current = self.store.get_clip(c["id"])
+                require(current and editing.version(current) == editing.version(c), "version_conflict")
+                clipmaster.preflight(self.service, self.store.get_project(p["id"]), current, preview)
             require(out.is_file() and out.stat().st_size, "render_failed")
             caption = folder / ".work_clip" / "captions.ass"
             if caption.is_file():
@@ -417,6 +432,9 @@ class Queue:
             shutil.rmtree(folder, ignore_errors=True)
             raise
         meta.pop("export_path", None)
+        if c["timeline"].get("native_clipmaster"):
+            meta["clipmaster"] = dict(snapshot=c["timeline"]["native_clipmaster"]["snapshot"],
+                                      status="needs_review", visual="unknown", audio="unknown")
         meta["planned_duration"] = editing.duration(plan["segments"])
         meta["output_start"] = a.get("start", 0)
         cp["result"]["renders"].append(dict(render_id=rid, clip_id=c["id"], version=editing.version(c)))
@@ -442,6 +460,10 @@ class Queue:
             geometry=m["geometry"], layer_boxes=m["layer_boxes"], subtitle_metrics=m["subtitle_metrics"],
             ass_path=ass if ass.is_file() else None)
         m["qc"] = qc
+        if "clipmaster" in m:
+            m["clipmaster"].update(technical="pass" if qc["technical_checks"]["ok"] else "fail",
+                sampled_visual="pass" if qc["visual_quality"]["ok"] else "fail",
+                status="needs_review", semantic="unknown", audio="unknown")
         with _connect() as db:
             db.execute("UPDATE native_renders SET meta=? WHERE id=?", (json.dumps(m), rid))
         return qc
