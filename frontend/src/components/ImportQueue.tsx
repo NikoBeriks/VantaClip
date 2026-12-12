@@ -12,6 +12,14 @@ export function ImportQueue({ onSelectProject }: Props) {
   const [batchText, setBatchText] = useState('')
   const [gameHint, setGameHint] = useState('auto')
   const [autoRender, setAutoRender] = useState(true)
+  const [useClipMaster, setUseClipMaster] = useState(true)
+  const [cmAspect, setCmAspect] = useState<'9:16' | '16:9' | '1:1'>('9:16')
+  const [cmMaxClips, setCmMaxClips] = useState(3)
+  const [cmConsentCloud, setCmConsentCloud] = useState(false)
+  const [cmCaptions, setCmCaptions] = useState(true)
+  const [cmSfx, setCmSfx] = useState(true)
+  const [cmBrand, setCmBrand] = useState(false)
+  const [cmDynamic, setCmDynamic] = useState(true)
   const [jobs, setJobs] = useState<JobItem[]>([])
   const [projects, setProjects] = useState<ProjectItem[]>([])
   const [busy, setBusy] = useState(false)
@@ -39,11 +47,28 @@ export function ImportQueue({ onSelectProject }: Props) {
     setBusy(true)
     setErr('')
     try {
-      await api.importSources({
-        sources: clean,
-        game_hint: gameHint,
-        auto_render: autoRender,
-      })
+      if (useClipMaster) {
+        for (const src of clean) {
+          await api.clipmasterAuto({
+            source_url: src,
+            aspect: cmAspect,
+            max_clips: cmMaxClips,
+            consent_cloud_text: cmConsentCloud,
+            consent_cloud_media: cmConsentCloud,
+            enable_captions: cmCaptions,
+            enable_sfx: cmSfx,
+            enable_brand: cmBrand,
+            enable_dynamic_framing: cmDynamic,
+            auto_render: autoRender,
+          })
+        }
+      } else {
+        await api.importSources({
+          sources: clean,
+          game_hint: gameHint,
+          auto_render: autoRender,
+        })
+      }
       setQuickUrl('')
       setBatchText('')
       await refresh()
@@ -82,29 +107,91 @@ export function ImportQueue({ onSelectProject }: Props) {
             disabled={busy || !quickUrl.trim()}
             onClick={() => submitSources([quickUrl])}
           >
-            {busy ? 'Запуск...' : 'Обработать стрим'}
+            {busy ? 'Запуск...' : useClipMaster ? 'Запустить ClipMaster' : 'Обработать стрим'}
           </button>
         </div>
 
-        <div className="row" style={{ marginTop: 14, justifyContent: 'space-between' }}>
-          <div className="row">
-            <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
-              Игра:&nbsp;
-              <select value={gameHint} onChange={(e) => setGameHint(e.target.value)}>
-                <option value="auto">Автоопределение</option>
-                <option value="minecraft">Minecraft</option>
-                <option value="cs2">CS2 / Counter-Strike</option>
-              </select>
-            </label>
+        <div className="row" style={{ marginTop: 14, justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <div className="row" style={{ flexWrap: 'wrap', gap: 12 }}>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                className={useClipMaster ? 'primary' : 'secondary'}
+                onClick={() => setUseClipMaster(true)}
+                title="Мультимодальный анализ всего стрима, профессиональный монтаж и Visual QC"
+              >
+                ✦ ClipMaster 1.3
+              </button>
+              <button
+                className={!useClipMaster ? 'primary' : 'secondary'}
+                onClick={() => setUseClipMaster(false)}
+                title="Классический пайплайн VANTA 1.2"
+              >
+                Классический 1.2
+              </button>
+            </div>
+            {useClipMaster ? (
+              <>
+                <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
+                  Формат:&nbsp;
+                  <select value={cmAspect} onChange={(e) => setCmAspect(e.target.value as '9:16' | '16:9' | '1:1')}>
+                    <option value="9:16">9:16 Shorts/TikTok</option>
+                    <option value="16:9">16:9 YouTube</option>
+                    <option value="1:1">1:1 Квадрат</option>
+                  </select>
+                </label>
+                <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
+                  Клипов:&nbsp;
+                  <select value={cmMaxClips} onChange={(e) => setCmMaxClips(Number(e.target.value))}>
+                    {[1, 2, 3, 4, 5, 6].map((n) => (
+                      <option key={n} value={n}>{n}</option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            ) : (
+              <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
+                Игра:&nbsp;
+                <select value={gameHint} onChange={(e) => setGameHint(e.target.value)}>
+                  <option value="auto">Автоопределение</option>
+                  <option value="minecraft">Minecraft</option>
+                  <option value="cs2">CS2 / Counter-Strike</option>
+                </select>
+              </label>
+            )}
             <label className="row" style={{ gap: 6, color: 'var(--platinum-2)', fontSize: 13 }}>
               <input type="checkbox" checked={autoRender} onChange={(e) => setAutoRender(e.target.checked)} />
-              Автоматически смонтировать топ-клипы (9:16)
+              Автомонтаж + Visual QC
             </label>
           </div>
           <button className="secondary" onClick={() => setShowAdvanced((v) => !v)}>
             {showAdvanced ? 'Скрыть пакетный импорт' : 'Пакетный / локальный импорт'}
           </button>
         </div>
+
+        {useClipMaster && (
+          <div className="row" style={{ marginTop: 10, gap: 14, flexWrap: 'wrap', fontSize: 12, color: 'var(--muted)' }}>
+            <label className="row" style={{ gap: 5 }}>
+              <input type="checkbox" checked={cmCaptions} onChange={(e) => setCmCaptions(e.target.checked)} />
+              Субтитры ASR
+            </label>
+            <label className="row" style={{ gap: 5 }}>
+              <input type="checkbox" checked={cmSfx} onChange={(e) => setCmSfx(e.target.checked)} />
+              SFX акценты
+            </label>
+            <label className="row" style={{ gap: 5 }}>
+              <input type="checkbox" checked={cmDynamic} onChange={(e) => setCmDynamic(e.target.checked)} />
+              Динамическое кадрирование
+            </label>
+            <label className="row" style={{ gap: 5 }}>
+              <input type="checkbox" checked={cmBrand} onChange={(e) => setCmBrand(e.target.checked)} />
+              Брендинг профиля
+            </label>
+            <label className="row" style={{ gap: 5, color: 'var(--platinum-2)' }}>
+              <input type="checkbox" checked={cmConsentCloud} onChange={(e) => setCmConsentCloud(e.target.checked)} />
+              Согласие на передачу текста и кадров в Gemini/OpenRouter (Free Only)
+            </label>
+          </div>
+        )}
 
         {showAdvanced && (
           <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
@@ -151,6 +238,11 @@ export function ImportQueue({ onSelectProject }: Props) {
               <div className="row" style={{ justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--muted)', fontSize: 12 }}>{j.message || j.error}</span>
                 <div className="row">
+                  {(j.status === 'running' || j.status === 'queued') && (
+                    <button className="secondary" onClick={() => api.cancelJob(j.id).then(refresh)}>
+                      Отменить
+                    </button>
+                  )}
                   {(j.status === 'interrupted' || j.status === 'failed') && (
                     <button className="secondary" onClick={() => api.resumeJob(j.id).then(refresh)}>
                       Возобновить

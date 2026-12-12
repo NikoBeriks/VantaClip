@@ -347,11 +347,17 @@ class UnifiedLLMClient:
                 with httpx.Client(timeout=8.0) as client:
                     r = client.get(f"{self.cfg.base_url.rstrip('/')}/models?key={api_key}")
                     if r.status_code == 200:
+                        raw_list = r.json().get("models") or []
                         all_gen = [
                             m["name"].replace("models/", "")
-                            for m in (r.json().get("models") or [])
+                            for m in raw_list
                             if "generateContent" in (m.get("supportedGenerationMethods") or [])
                         ]
+                        ctx_map = {
+                            m["name"].replace("models/", ""): int(m.get("inputTokenLimit") or 131072)
+                            for m in raw_list
+                            if m.get("name")
+                        }
                         free_models = [m for m in all_gen if _is_gemini_model_verified_free(m)]
                         # Sort by verified preference order; exclude deprecated 2.5/2.0 when active 3.x free models exist
                         active_free = [m for m in free_models if m not in GEMINI_DEPRECATED_FREE_MODELS]
@@ -369,7 +375,9 @@ class UnifiedLLMClient:
                             "live": True,
                             "models": chosen_list,
                             "all_available_count": len(all_gen),
+                            "context_lengths": {m: ctx_map.get(m, 131072) for m in chosen_list},
                             "multimodal_models": [m for m in free_models if m.startswith("gemini-")],
+                            "audio_models": [m for m in free_models if m.startswith("gemini-")],
                             "recommended_free_model": best,
                             "free_verified": True,
                             "note": neon_note,
@@ -446,6 +454,7 @@ class UnifiedLLMClient:
         temperature: float = 0.3,
         max_tokens: int = 1600,
         images_b64: list[str] | None = None,
+        audio_clips: list[tuple[str, str]] | None = None,
         use_cache: bool = True,
         json_mode: bool = False,
     ) -> dict[str, Any]:
@@ -458,7 +467,11 @@ class UnifiedLLMClient:
         api_key = self._get_api_key()
 
         # Check response cache first (saves free quota tokens & requests)
-        ckey = _cache_key(prov, self.cfg.model, messages, images_b64, temperature) if (use_cache and not tools) else None
+        ckey = (
+            _cache_key(prov, self.cfg.model, messages, images_b64, temperature)
+            if (use_cache and not tools and not audio_clips)
+            else None
+        )
         if ckey:
             cached = _get_cached_response(ckey)
             if cached is not None:
@@ -484,6 +497,7 @@ class UnifiedLLMClient:
                     temperature,
                     max_tokens,
                     images_b64=images_b64,
+                    audio_clips=audio_clips,
                     json_mode=json_mode,
                 )
             elif prov == "anthropic":
@@ -496,7 +510,7 @@ class UnifiedLLMClient:
                     api_key,
                     temperature,
                     max_tokens,
-                    images_b64=images_b64 if prov == "openrouter" else None,
+                    images_b64=images_b64 if prov in ("openrouter", "ollama", "lmstudio") else None,
                     json_mode=json_mode,
                 )
             _record_quota_call(prov, self.cfg.model)
@@ -648,6 +662,7 @@ class UnifiedLLMClient:
         temperature: float,
         max_tokens: int,
         images_b64: list[str] | None = None,
+        audio_clips: list[tuple[str, str]] | None = None,
         json_mode: bool = False,
     ) -> dict[str, Any]:
         contents = []
@@ -658,9 +673,13 @@ class UnifiedLLMClient:
             else:
                 role = "model" if m["role"] == "assistant" else "user"
                 parts_list: list[dict[str, Any]] = [{"text": str(m.get("content", ""))}]
-                if images_b64 and idx_m == len(messages) - 1 and role == "user":
-                    for b64 in images_b64[:6]:
-                        parts_list.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+                if idx_m == len(messages) - 1 and role == "user":
+                    if images_b64:
+                        for b64 in images_b64[:6]:
+                            parts_list.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+                    if audio_clips:
+                        for mime, b64 in audio_clips[:2]:
+                            parts_list.append({"inlineData": {"mimeType": mime, "data": b64}})
                 contents.append({"role": role, "parts": parts_list})
         gen_cfg: dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
         if json_mode and not tools and not self.cfg.model.startswith("gemma"):
@@ -690,11 +709,11 @@ class UnifiedLLMClient:
         url = f"{self.cfg.base_url.rstrip('/')}/models/{self.cfg.model}:generateContent?key={api_key}"
         last_exc: Exception | None = None
         data: dict[str, Any] = {}
-        for attempt in range(3):
+        for attempt in range(1 if self.cfg.strict_route else 3):
             try:
-                with httpx.Client(timeout=90.0) as client:
+                with httpx.Client(timeout=90.0, trust_env=not self.cfg.strict_route) as client:
                     resp = client.post(url, json=payload)
-                    if resp.status_code in (500, 502, 503, 504) and attempt < 2:
+                    if resp.status_code in (500, 502, 503, 504) and attempt < (0 if self.cfg.strict_route else 2):
                         time.sleep(1.5 * (attempt + 1))
                         continue
                     resp.raise_for_status()
@@ -703,7 +722,7 @@ class UnifiedLLMClient:
                     break
             except (httpx.RemoteProtocolError, httpx.ReadTimeout, httpx.ConnectError) as exc:
                 last_exc = exc
-                if attempt < 2:
+                if attempt < (0 if self.cfg.strict_route else 2):
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise
@@ -716,4 +735,20 @@ class UnifiedLLMClient:
             if "functionCall" in p:
                 fc = p["functionCall"]
                 tcalls.append({"id": f"gem_{idx}", "name": fc.get("name", ""), "arguments": fc.get("args", {})})
-        return {"content": "\n".join(texts), "tool_calls": tcalls, "provider": "gemini", "model": self.cfg.model}
+        um = data.get("usageMetadata") or {}
+        usage = {
+            k: int(v)
+            for k, v in (
+                ("prompt_tokens", um.get("promptTokenCount")),
+                ("completion_tokens", um.get("candidatesTokenCount")),
+                ("total_tokens", um.get("totalTokenCount")),
+            )
+            if isinstance(v, int)
+        }
+        return {
+            "content": "\n".join(texts),
+            "tool_calls": tcalls,
+            "provider": "gemini",
+            "model": self.cfg.model,
+            **({"usage": usage} if usage else {}),
+        }

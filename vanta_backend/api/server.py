@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from ..native import bridge, editing, gateway
-from .clipmaster import router as clipmaster_router
+from .clipmaster import cancel_auto_job as cancel_clipmaster_auto_job, router as clipmaster_router
 from ..native.contract import Fault
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -681,6 +681,8 @@ def cancel_job_ep(job_id: str) -> dict[str, Any]:
         return native_control("cancel_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    if job["kind"] == "clipmaster_auto":
+        cancel_clipmaster_auto_job(job_id)
     store.update_job(job_id, status="cancelled", message="Задача отменена пользователем")
     return {"ok": True, "job": store.get_job(job_id)}
 

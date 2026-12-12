@@ -112,6 +112,24 @@ export const api = {
     return req<any>('/api/studio/stickers/upload', { method: 'POST', body: fd })
   },
 
+  // VANTA ClipMaster 1.3 (Multimodal AI Director + Visual QC + Bounded Self-Correction)
+  clipmasterRead: (body: Record<string, unknown> = {}) =>
+    req<any>('/api/native/clipmaster/read', { method: 'POST', body: JSON.stringify(body) }),
+  clipmasterAuto: (body: {
+    project_id?: string | null
+    source_url?: string | null
+    aspect?: '9:16' | '16:9' | '1:1'
+    max_clips?: number
+    consent_cloud_text?: boolean
+    consent_cloud_media?: boolean
+    enable_captions?: boolean
+    enable_sfx?: boolean
+    enable_brand?: boolean
+    enable_motion?: boolean
+    enable_dynamic_framing?: boolean
+    auto_render?: boolean
+  }) => req<any>('/api/native/clipmaster/auto', { method: 'POST', body: JSON.stringify(body) }),
+
   // Autopilot & Monitors
   autopilotStatus: () => req<any>('/api/autopilot/status'),
   pauseAutopilot: () => req<any>('/api/autopilot/pause', { method: 'POST' }),

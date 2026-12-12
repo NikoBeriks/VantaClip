@@ -9,11 +9,33 @@ from jsonschema import Draft202012Validator
 
 from . import editing, media
 from .contract import Fault, require
+from ..config import ASSETS_DIR
 from ..core.jobs import _connect
+from ..video.subtitles import SUBTITLE_PRESETS
 
 ROOT = Path(__file__).resolve().parents[1] / "vanta-clipmaster"
-TRUST = "c4ad3cec2683287523248ea0a3a00fcff990bf18e7507a967e5ebce1cce4269a"
+TRUST = "93a361042e9cba123f867e8c29e7f34b3e0c7bc3842074af219907fbd1b5283b"
 FULL = dict(x=0, y=0, w=1, h=1)
+WEBCAM_LAYOUTS = frozenset({"top_cam", "bottom_cam", "circle_cam", "fixed_split", "dual_cam"})
+SFX_STYLES = ("whoosh", "pop", "impact", "riser", "ding")
+
+
+def allowed_music_assets():
+    """Return verified local royalty-free music assets under ASSETS_DIR/music (never arbitrary paths)."""
+    root = ASSETS_DIR / "music"
+    if not root.is_dir():
+        return {}
+    out = {}
+    for p in sorted(root.glob("*")):
+        if p.suffix.lower() not in (".mp3", ".wav", ".ogg", ".m4a", ".flac"):
+            continue
+        try:
+            verified = media.inside(p, ASSETS_DIR)
+            if verified.is_file() and verified.stat().st_nlink == 1:
+                out["music_" + verified.stem] = str(verified)
+        except (Fault, OSError):
+            continue
+    return out
 
 
 def digest(value):
@@ -128,12 +150,23 @@ def context(service, sel):
     if sel["webcam"] == "present":
         require(c and editing.read_plan(c).get("cam1_crop"), "FRM-01",
                 "Confirm webcam crop on the target clip before requesting a split")
-    caps = dict(adapter="1.0/native-1", speed=1, max_segments=32, max_seconds=300,
-                framing="static full/gameplay + optional confirmed webcam, contain",
+    music_map = allowed_music_assets()
+    all_animations = sorted(m["id"] for m in editing.MOTION_EFFECTS)
+    caps = dict(adapter="1.1/native-1", speed=1, max_segments=32, max_seconds=300,
+                framing="dynamic/static layouts (blur_backdrop, fit_16_9, fullscreen, freeform, top_cam, circle_cam)",
+                layouts=["freeform", "blur_backdrop", "fit_16_9", "fullscreen"] + (
+                    ["top_cam", "bottom_cam", "circle_cam", "fixed_split"] if sel["webcam"] == "present" else []
+                ),
+                dynamic_framing=True,
                 captions="exact ASR phrase" if "captions" in features else None,
-                brand_profile_id="current" if brand else None, music=False,
+                subtitle_presets=sorted(SUBTITLE_PRESETS.keys()) if "captions" in features else [],
+                brand_profile_id="current" if brand else None,
+                music=bool(music_map),
+                music_assets=sorted(music_map.keys()),
+                sfx_styles=list(SFX_STYLES),
                 effects=sorted(editing.STICKER_BY_ID) if sel["motion"] else [],
-                animation="fade" if "fade" in {m["id"] for m in editing.MOTION_EFFECTS} else None,
+                animation="fade" if "fade" in all_animations else (all_animations[0] if all_animations else None),
+                animations=all_animations if sel["motion"] else [],
                 camera_crop=editing.read_plan(c)["cam1_crop"] if sel["webcam"] == "present" else None,
                 assets=[], visual_qc="unknown", confidence_zero="unknown unless measured")
     previous = c["timeline"].get("native_clipmaster", {}) if c else {}
@@ -168,7 +201,12 @@ def validate(packet, proposal):
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", plan["plan_id"]), "invalid_plan_id")
     require(plan["format"] == sel["aspect"] and plan["webcam"] == sel["webcam"], "FRM-01")
     require(plan["brand_profile_id"] in (None, caps["brand_profile_id"]), "BRD-01")
-    require(plan["audio"]["music_asset_id"] is None and plan["audio"]["dialogue_priority"], "AUD-02")
+    music_id = plan["audio"]["music_asset_id"]
+    music_map = allowed_music_assets()
+    require((music_id is None or music_id in music_map) and plan["audio"]["dialogue_priority"], "AUD-02")
+    chosen_layout = plan.get("layout") or "freeform"
+    if chosen_layout in WEBCAM_LAYOUTS:
+        require(sel["webcam"] == "present", "FRM-01", "Webcam layout requires confirmed webcam")
     fixes = []
 
     def fix(rule, obj, start, end):
@@ -229,15 +267,56 @@ def validate(packet, proposal):
         regions.append(dict(id=key, fit="contain", **frame["destination"]))
     require("game" in crops, "FRM-02")
     layers = []
+    valid_anims = {m["id"] for m in editing.MOTION_EFFECTS}
     for fx in plan["effects"]:
         require(type(fx["in_ms"]) is int and type(fx["out_ms"]) is int, "invalid_time")
-        require(fx["preset_id"] in caps["effects"] and fx["asset_id"] is None and caps["animation"], "MOT-03")
-        layers.append(dict(kind="sticker", preset=fx["preset_id"], animation=caps["animation"],
-                           start=fx["in_ms"]/1000, end=fx["out_ms"]/1000))
-    native = editing.validate(dict(segments=spans, aspect=sel["aspect"], layout="freeform",
-        custom_regions=regions, game_crop=crops["game"], cam1_crop=crops.get("cam1"),
-        words=words, add_subtitles=bool(words), layers=layers, rotate_banners=bool(plan["brand_profile_id"]),
-        mix={"normalize_audio": True}), packet["source_duration_ms"]/1000)
+        anim = fx.get("animation") or caps["animation"]
+        require(fx["preset_id"] in caps["effects"] and fx["asset_id"] is None and anim in valid_anims, "MOT-03")
+        layer = dict(kind="sticker", preset=fx["preset_id"], animation=anim,
+                     start=fx["in_ms"]/1000, end=fx["out_ms"]/1000)
+        for coord in ("x", "y", "scale"):
+            if coord in fx:
+                layer[coord] = float(fx[coord])
+        layers.append(layer)
+    audio_cfg = plan["audio"]
+    sfx_cues = []
+    for cue in audio_cfg.get("sfx_cues") or []:
+        require(type(cue["at_ms"]) is int and 0 <= cue["at_ms"] < total, "AUD-03")
+        sfx_cues.append(dict(at=cue["at_ms"]/1000, style=cue["style"]))
+    mix_cfg = dict(
+        normalize_audio=bool(audio_cfg.get("normalize_audio", True)),
+        denoise_audio=bool(audio_cfg.get("denoise_audio", False)),
+        volume_gain=float(audio_cfg.get("volume_gain", 1.0)),
+        cues=sfx_cues,
+    )
+    dyn = plan.get("dynamic_framing") or {}
+    can_auto_comp = sel["aspect"] == "9:16" and sel["webcam"] != "present"
+    framing_cfg = dict(
+        enable_dynamic_pan=bool(dyn.get("enable_dynamic_pan", False)),
+        enable_dynamic_composition=bool(dyn.get("enable_dynamic_composition", False)) and can_auto_comp,
+    )
+    cap_style = plan.get("caption_style") or {}
+    native_kwargs = dict(
+        segments=spans, aspect=sel["aspect"], layout=chosen_layout,
+        custom_regions=regions if chosen_layout == "freeform" else [],
+        game_crop=crops["game"], cam1_crop=crops.get("cam1"),
+        words=words, add_subtitles=bool(words), layers=layers,
+        rotate_banners=bool(plan["brand_profile_id"]),
+        mix=mix_cfg, framing=framing_cfg,
+        add_zoom=bool(dyn.get("add_zoom", False)),
+        transition=plan.get("transition") or "none",
+    )
+    if dyn.get("game_zoom") is not None:
+        native_kwargs["game_zoom"] = float(dyn["game_zoom"])
+    if cap_style.get("preset"):
+        native_kwargs["subtitle_preset"] = str(cap_style["preset"])
+    if cap_style.get("scale") is not None:
+        native_kwargs["subtitle_scale"] = float(cap_style["scale"])
+    if cap_style.get("bottom") is not None:
+        native_kwargs["bottom"] = float(cap_style["bottom"])
+    if "highlight" in cap_style:
+        native_kwargs["highlight"] = cap_style["highlight"]
+    native = editing.validate(native_kwargs, packet["source_duration_ms"]/1000)
     require(Draft202012Validator(schema).is_valid(plan), "invalid_correction")
     return dict(status="validated", plan=native, clip_plan=plan, conflicts=fixes, snapshot=packet["snapshot"],
                 qc=dict(visual="unknown", audio="unknown", status="needs_review"))
@@ -300,3 +379,166 @@ def preflight(service, project, clip, preview=False):
                              (clip["id"], editing.version(clip), project["id"])).fetchone()
         require(row, "preview_required")
         service.queue.output(row["id"])
+
+
+def post_render_self_correct(service, clip_id, qc_report, sync_report=None, max_iterations=2):
+    """Bounded post-render self-correction (FIX-01..FIX-04).
+
+    Inspects measurable Visual QC 2.1 + subtitle sync defects and applies deterministic
+    corrective edits to the clip's native_plan (strictly capped at max_iterations, zero infinite loops).
+    """
+    clip = service.store.get_clip(clip_id)
+    require(clip and editing.version(clip), "native_clip_required")
+    project = service.store.get_project(clip["project_id"])
+    require(project, "not_found")
+    audit = deepcopy(clip["timeline"].get("native_clipmaster") or {})
+    qc_iters = int(audit.get("qc_correction_iterations", 0))
+    cap_iters = min(2, max(1, int(max_iterations)))
+    if qc_iters >= cap_iters:
+        return dict(
+            status="needs_review",
+            corrected=False,
+            iterations_used=qc_iters,
+            max_iterations=cap_iters,
+            fixes=[],
+            reason="FIX-03: post-render self-correction iteration limit reached",
+        )
+
+    plan = deepcopy(editing.read_plan(clip))
+    total_dur = editing.duration(plan["segments"])
+    fixes = []
+    hints = set(qc_report.get("auto_fix_hints") or [])
+    vis_checks = (qc_report.get("visual_quality") or {}).get("checks") or {}
+    all_issues = " ".join(
+        list(qc_report.get("critical_issues") or [])
+        + list(qc_report.get("warnings") or [])
+        + list(qc_report.get("issues") or [])
+    ).lower()
+
+    # 1. Framing / webcam authenticity / webcam-inside-gameplay duplication
+    if "fallback_non_camera_layout" in hints or "фиктивная камера" in all_issues or "дублирование игрового" in all_issues:
+        old_layout = plan["layout"]
+        new_layout = "blur_backdrop" if plan["aspect"] == "9:16" else "fit_16_9"
+        if old_layout != new_layout or plan.get("cam1_crop") is not None:
+            plan["layout"] = new_layout
+            plan["cam1_crop"] = None
+            plan["custom_regions"] = []
+            fixes.append(conflict("FRM-01", dict(layout=new_layout, cam1_crop=None),
+                                  f"QC detected invalid/duplicate webcam in layout '{old_layout}'"))
+    elif (vis_checks.get("game_area_ratio") or 1.0) < 0.24 and plan["aspect"] == "9:16" and plan["layout"] not in ("blur_backdrop", "fullscreen"):
+        old_layout = plan["layout"]
+        plan["layout"] = "blur_backdrop"
+        plan["custom_regions"] = []
+        fixes.append(conflict("FRM-02", dict(layout="blur_backdrop"),
+                              f"Game area ratio too small ({vis_checks.get('game_area_ratio')}); switched from '{old_layout}'"))
+
+    # 2. Subtitle clipping / too-small font / unsafe margin / banner-subtitle overlap
+    if "shrink_subtitles" in hints or "обрезание субтитров" in all_issues:
+        old_scale = float(plan.get("subtitle_scale", 1.0))
+        new_scale = round(max(0.72, old_scale - 0.14), 2)
+        if new_scale < old_scale:
+            plan["subtitle_scale"] = new_scale
+            fixes.append(conflict("CAP-03", dict(subtitle_scale=new_scale),
+                                  f"Shrunk clipped subtitles from {old_scale} to {new_scale}"))
+    elif "субтитры мелковаты" in all_issues:
+        old_scale = float(plan.get("subtitle_scale", 1.0))
+        new_scale = round(min(1.35, old_scale + 0.18), 2)
+        if new_scale > old_scale:
+            plan["subtitle_scale"] = new_scale
+            fixes.append(conflict("CAP-03", dict(subtitle_scale=new_scale),
+                                  f"Increased small smartphone subtitles from {old_scale} to {new_scale}"))
+    if "перекры" in all_issues or "overlap" in all_issues:
+        old_bottom = plan.get("bottom")
+        new_bottom = 0.28 if (old_bottom is None or old_bottom > 0.34) else 0.36
+        if old_bottom != new_bottom:
+            plan["bottom"] = new_bottom
+            fixes.append(conflict("CAP-03", dict(bottom=new_bottom),
+                                  f"Adjusted caption bottom margin from {old_bottom} to {new_bottom} to avoid HUD/overlay overlap"))
+        if len(plan.get("layers") or []) > 0:
+            kept = [l for l in plan["layers"] if l["kind"] == "banner"][:1]
+            if len(kept) < len(plan["layers"]):
+                removed = len(plan["layers"]) - len(kept)
+                plan["layers"] = kept
+                fixes.append(conflict("MOT-02", dict(layers_remaining=len(kept)),
+                                      f"Removed {removed} colliding decorative overlay(s) to preserve readability"))
+
+    # 3. Subtitle-audio synchronization drift
+    sync = sync_report or vis_checks.get("subtitle_sync") or {}
+    if isinstance(sync, dict) and sync.get("available"):
+        offset_ms = float(sync.get("median_offset_ms") or 0.0)
+        sync_score = float(sync.get("sync_score") or 100.0)
+        if (sync_score < 70.0 or abs(offset_ms) >= 180.0) and plan.get("words"):
+            shift_sec = round(-max(-0.6, min(0.6, offset_ms / 1000.0)), 3)
+            if abs(shift_sec) >= 0.05:
+                shifted = []
+                last_end = 0.0
+                for w in plan["words"]:
+                    s0 = max(last_end, min(total_dur - 0.06, round(float(w["start"]) + shift_sec, 3)))
+                    s1 = max(s0 + 0.05, min(total_dur, round(float(w["end"]) + shift_sec, 3)))
+                    shifted.append(dict(w, start=s0, end=s1))
+                    last_end = s1
+                plan["words"] = shifted
+                fixes.append(conflict("CAP-02", dict(shift_sec=shift_sec),
+                                      f"Corrected subtitle audio drift (offset={offset_ms:.0f}ms, sync_score={sync_score:.0f})"))
+
+    # 4. Audio loudness / silence issues
+    probe = qc_report.get("probe") or {}
+    mean_vol = probe.get("mean_volume_db")
+    if ("тишина в аудио" in all_issues or (isinstance(mean_vol, (int, float)) and mean_vol < -32.0)):
+        mix = dict(plan.get("mix") or {})
+        old_gain = float(mix.get("volume_gain", 1.0))
+        new_gain = round(min(1.5, max(old_gain, 1.25)), 2)
+        if not mix.get("normalize_audio", True) or new_gain != old_gain:
+            mix["normalize_audio"] = True
+            mix["volume_gain"] = new_gain
+            plan["mix"] = mix
+            fixes.append(conflict("AUD-01", dict(normalize_audio=True, volume_gain=new_gain),
+                                  f"Boosted quiet audio mix (mean_vol={mean_vol})"))
+
+    # 5. Bad cut boundaries / white flash at start
+    if "disable_transition_flash" in hints or "белая вспышка" in all_issues:
+        if plan.get("transition") != "none":
+            plan["transition"] = "none"
+            fixes.append(conflict("EDT-02", dict(transition="none"), "Disabled start transition to eliminate white flash"))
+
+    # 6. Excessive decorative effects (>2 stickers)
+    stickers = [l for l in (plan.get("layers") or []) if l["kind"] == "sticker"]
+    if len(stickers) > 2:
+        banners = [l for l in plan["layers"] if l["kind"] == "banner"]
+        plan["layers"] = banners + stickers[:2]
+        fixes.append(conflict("MOT-02", dict(stickers_kept=2),
+                              f"Pruned excessive decorative stickers ({len(stickers)} -> 2)"))
+
+    if not fixes:
+        passed = bool(qc_report.get("ok")) and int(qc_report.get("score") or 0) >= 80
+        return dict(
+            status="pass" if passed else "needs_review",
+            corrected=False,
+            iterations_used=qc_iters,
+            max_iterations=cap_iters,
+            fixes=[],
+            reason="No deterministic correction needed" if passed else "Unresolved QC issue requires manual review",
+        )
+
+    validated = editing.validate(plan, project["duration"])
+    audit["qc_correction_iterations"] = qc_iters + 1
+    audit.setdefault("qc_correction_history", []).append(dict(iteration=qc_iters + 1, fixes=fixes))
+    audit["fixes_used"] = int(audit.get("fixes_used", 0)) + len(fixes)
+    key = digest(["qc_fix", clip_id, editing.version(clip), qc_iters + 1])
+    fp = digest([editing.version(clip), validated])
+    summary = dict(clip_id=clip_id, project_id=project["id"], version=editing.version(clip) + 1,
+                   status="corrected", iteration=qc_iters + 1, fixes=fixes)
+    editing.operate(
+        service.store, project, clip, "apply_director_plan",
+        dict(expected_version=editing.version(clip), plan=validated, moment_index=None),
+        lambda: {},
+        receipt=(key, fp, summary, audit),
+    )
+    return dict(
+        status="corrected",
+        corrected=True,
+        new_version=editing.version(clip) + 1,
+        iterations_used=qc_iters + 1,
+        max_iterations=cap_iters,
+        fixes=fixes,
+    )

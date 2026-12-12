@@ -174,3 +174,105 @@ def test_stages_retry_resume_and_free_only(scene,monkeypatch):
         raise httpx.HTTPStatusError("busy",request=None,response=httpx.Response(503,headers={"Retry-After":"60"}))
     fake.chat = busy
     assert restart.execute(req.model_copy(update={"run_id":"busy"}))["metrics"]["status"] == "paused"
+
+
+def test_gemini_free_only_and_multimodal_capabilities(scene, monkeypatch):
+    s = scene
+    # Paid Gemini model blocked by Free Only
+    fake_api = SimpleNamespace(
+        secrets=SimpleNamespace(get_secret=lambda *a, **k: "fake-key"),
+        load_settings=lambda: dict(ai_provider="gemini", ai_mode="hybrid", ai_model="gemini-2.5-pro"),
+    )
+    req_paid = ai.Run(
+        selection=Selection(**s.sel), run_id="gem_paid", provider="gemini",
+        model="gemini-2.5-pro", consent_cloud_text=True,
+    )
+    with pytest.raises(Fault, match="free_only"):
+        ai.provider_with_caps(fake_api, req_paid)
+
+    # Free Gemini model without explicit cloud consent blocked
+    fake_api_free = SimpleNamespace(
+        secrets=SimpleNamespace(get_secret=lambda *a, **k: "fake-key"),
+        load_settings=lambda: dict(ai_provider="gemini", ai_mode="hybrid", ai_model="gemini-3.5-flash"),
+    )
+    req_no_consent = ai.Run(
+        selection=Selection(**s.sel), run_id="gem_nc", provider="gemini",
+        model="gemini-3.5-flash", consent_cloud_text=False,
+    )
+    with pytest.raises(Fault, match="free_only"):
+        ai.provider_with_caps(fake_api_free, req_no_consent)
+
+    # Free Gemini model with consent + live verified list_models unlocks images + audio
+    monkeypatch.setattr(
+        ai.providers.UnifiedLLMClient, "list_models",
+        lambda self, free_only=True: dict(
+            ok=True, live=True, free_verified=True,
+            models=["gemini-3.5-flash"],
+            context_lengths={"gemini-3.5-flash": 131072},
+            multimodal_models=["gemini-3.5-flash"],
+            audio_models=["gemini-3.5-flash"],
+        ),
+    )
+    req_mm = ai.Run(
+        selection=Selection(**s.sel), run_id="gem_mm", provider="gemini",
+        model="gemini-3.5-flash", consent_cloud_text=True, consent_cloud_media=True,
+        include_frames=True, include_audio=True,
+    )
+    _, limit, caps = ai.provider_with_caps(fake_api_free, req_mm)
+    assert limit == 49152
+    assert caps["images"] is True and caps["audio"] is True
+
+
+def test_expanded_editing_and_bounded_self_correction(scene):
+    s = scene
+    # Expanded ClipPlan with layout, dynamic_framing, caption_style, sfx_cues
+    ext_plan = dict(
+        s.plan,
+        layout="blur_backdrop",
+        dynamic_framing=dict(enable_dynamic_pan=True, enable_dynamic_composition=True, add_zoom=True, game_zoom=1.1),
+        caption_style=dict(preset="viral_white_yellow", scale=1.05, bottom=0.28, highlight="#FFD700"),
+        transition="fade",
+        audio=dict(
+            music_asset_id=None, dialogue_priority=True, normalize_audio=True,
+            denoise_audio=False, volume_gain=1.0,
+            sfx_cues=[dict(at_ms=250, style="pop", reason="hook")],
+        ),
+    )
+    checked = cm.validate(s.packet, dict(s.proposal, clip_plan=ext_plan))
+    assert checked["plan"]["layout"] == "blur_backdrop"
+    assert checked["plan"]["mix"]["cues"][0]["style"] == "pop"
+    assert checked["plan"]["framing"]["enable_dynamic_pan"] is True
+
+    # Webcam layout rejected when webcam != present
+    with pytest.raises(Fault, match="FRM-01"):
+        cm.validate(s.packet, dict(s.proposal, clip_plan=dict(ext_plan, layout="top_cam")))
+
+    # Apply plan, then test bounded post_render_self_correct (max 2 iterations)
+    cm.apply(s.svc, dict(clip_id=s.sel["clip_id"], expected_version=1, clipmaster=dict(s.proposal, clip_plan=ext_plan)), "desktop", lambda: None)
+
+    bad_qc = dict(
+        ok=False, score=52,
+        critical_issues=["Обрезание субтитров: ширина строки", "Белая вспышка в начале ролика"],
+        warnings=["Перекрытие субтитров и баннера"],
+        auto_fix_hints=["shrink_subtitles", "disable_transition_flash"],
+        probe=dict(mean_volume_db=-38.0),
+        visual_quality=dict(checks=dict(game_area_ratio=0.45)),
+    )
+    bad_sync = dict(available=True, sync_score=55.0, median_offset_ms=260.0)
+    r1 = cm.post_render_self_correct(s.svc, s.sel["clip_id"], bad_qc, sync_report=bad_sync, max_iterations=2)
+    assert r1["corrected"] is True and r1["iterations_used"] == 1
+    rules1 = {f["rule"] for f in r1["fixes"]}
+    assert {"CAP-03", "CAP-02", "AUD-01", "EDT-02"} <= rules1
+
+    # Iteration 2: fake webcam fallback
+    bad_qc2 = dict(ok=False, score=60, critical_issues=["Фиктивная камера"], auto_fix_hints=["fallback_non_camera_layout"], visual_quality=dict(checks={}))
+    r2 = cm.post_render_self_correct(s.svc, s.sel["clip_id"], bad_qc2, max_iterations=2)
+    # Already blur_backdrop without cam1_crop -> no deterministic fix needed or needs_review; test hard cap by forcing 2nd fix
+    bad_qc2_clip = dict(ok=False, score=60, critical_issues=["Обрезание субтитров"], auto_fix_hints=["shrink_subtitles"], visual_quality=dict(checks={}))
+    r2b = cm.post_render_self_correct(s.svc, s.sel["clip_id"], bad_qc2_clip, max_iterations=2)
+    assert r2b["corrected"] is True and r2b["iterations_used"] == 2
+
+    # Iteration 3 MUST stop with needs_review (no infinite loop!)
+    r3 = cm.post_render_self_correct(s.svc, s.sel["clip_id"], bad_qc2_clip, max_iterations=2)
+    assert r3["corrected"] is False and r3["status"] == "needs_review" and r3["iterations_used"] == 2
+

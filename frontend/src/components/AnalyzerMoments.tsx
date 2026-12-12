@@ -34,6 +34,7 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
   const [selectedIdx, setSelectedIdx] = useState<number[]>([])
   const [batchAspect, setBatchAspect] = useState('9:16')
   const [batchMsg, setBatchMsg] = useState('')
+  const [cmConsentCloud, setCmConsentCloud] = useState(false)
   const [momentRatings, setMomentRatings] = useState<Record<number, 1 | -1>>({})
   const [busy, setBusy] = useState(false)
 
@@ -74,6 +75,30 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
     try {
       await api.analyzeProject(projectId)
       await loadDetail(projectId)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runClipMasterOnProject = async () => {
+    if (!projectId) return
+    setBusy(true)
+    setBatchMsg('Запуск ClipMaster 1.3 (анализ всего стрима → монтаж → Visual QC)...')
+    try {
+      const r = await api.clipmasterAuto({
+        project_id: projectId,
+        aspect: (batchAspect as '9:16' | '16:9' | '1:1') || '9:16',
+        max_clips: 3,
+        consent_cloud_text: cmConsentCloud,
+        consent_cloud_media: cmConsentCloud,
+        enable_captions: true,
+        enable_sfx: true,
+        enable_dynamic_framing: true,
+        auto_render: true,
+      })
+      setBatchMsg(`ClipMaster запущен (задача ${r.job_id}). Прогресс отображается на вкладке «Главная».`)
+    } catch (e: any) {
+      setBatchMsg(`Ошибка ClipMaster: ${e?.message}`)
     } finally {
       setBusy(false)
     }
@@ -123,6 +148,18 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
           <button className="secondary" disabled={!projectId || busy} onClick={reanalyze}>
             Переанализировать
           </button>
+          <button
+            className="primary"
+            disabled={!projectId || busy}
+            onClick={runClipMasterOnProject}
+            title="Запустить ClipMaster 1.3 для автоматического отбора, монтажа и Visual QC"
+          >
+            ✦ ClipMaster 1.3
+          </button>
+          <label className="row" style={{ gap: 5, fontSize: 12, color: 'var(--muted)' }} title="Разрешить отправку транскрипта и кадров в Gemini/OpenRouter (Free Only)">
+            <input type="checkbox" checked={cmConsentCloud} onChange={(e) => setCmConsentCloud(e.target.checked)} />
+            Облако (Free Only)
+          </label>
         </div>
 
         <div className="row">

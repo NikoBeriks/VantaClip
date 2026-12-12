@@ -53,7 +53,7 @@ export function App() {
       <aside className="sidebar">
         <div className="brand-wrap">
           <div className="brand">VANTA CLIPS</div>
-          <div className="brand-sub">1.3.0-dev Studio · Obsidian</div>
+          <div className="brand-sub">1.3.0-rc.1 Studio · Obsidian</div>
         </div>
 
         {nav.map(([id, icon, label]) => (

@@ -304,6 +304,25 @@
               "string",
               "null"
             ]
+          },
+          "animation": {
+            "type": "string",
+            "minLength": 1
+          },
+          "x": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "y": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "scale": {
+            "type": "number",
+            "minimum": 0.65,
+            "maximum": 1.5
           }
         },
         "required": [
@@ -327,11 +346,118 @@
         },
         "dialogue_priority": {
           "type": "boolean"
+        },
+        "normalize_audio": {
+          "type": "boolean"
+        },
+        "denoise_audio": {
+          "type": "boolean"
+        },
+        "volume_gain": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.8
+        },
+        "sfx_cues": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "at_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "style": {
+                "enum": [
+                  "whoosh",
+                  "pop",
+                  "impact",
+                  "riser",
+                  "ding"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "at_ms",
+              "style"
+            ]
+          }
         }
       },
       "required": [
         "music_asset_id",
         "dialogue_priority"
+      ]
+    },
+    "layout": {
+      "enum": [
+        "freeform",
+        "blur_backdrop",
+        "fit_16_9",
+        "fullscreen",
+        "top_cam",
+        "bottom_cam",
+        "circle_cam",
+        "fixed_split",
+        "dual_cam"
+      ]
+    },
+    "dynamic_framing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enable_dynamic_pan": {
+          "type": "boolean"
+        },
+        "enable_dynamic_composition": {
+          "type": "boolean"
+        },
+        "add_zoom": {
+          "type": "boolean"
+        },
+        "game_zoom": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 1.5
+        }
+      }
+    },
+    "caption_style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scale": {
+          "type": "number",
+          "minimum": 0.65,
+          "maximum": 1.5
+        },
+        "bottom": {
+          "type": "number",
+          "minimum": 0.24,
+          "maximum": 0.65
+        },
+        "highlight": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "transition": {
+      "enum": [
+        "none",
+        "fade"
       ]
     },
     "brand_profile_id": {

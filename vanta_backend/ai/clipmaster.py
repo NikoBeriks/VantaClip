@@ -1,9 +1,17 @@
-"""Bounded text proposal stages. No provider tools, media uploads or implicit execution."""
+"""Bounded multimodal proposal stages (Gemini Free Tier, OpenRouter :free, Ollama).
+
+Supports contact sheets/keyframes, speech/transcripts, optional audio snippets (when
+supported by the model and explicitly consented by the user), webcam/game context,
+strict Free Only enforcement, and deterministic ClipPlan validation.
+"""
+import base64
 import json
 import random
+import subprocess
 import threading
 import time
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Annotated, Literal
 
 import httpx
@@ -12,17 +20,22 @@ from pydantic import Field, ValidationError
 from . import providers
 from ..core.jobs import _connect
 from ..core.secrets import _dpapi_encrypt, _dpapi_decrypt
-from ..native import clipmaster as cm
+from ..native import clipmaster as cm, media
 from ..native.contract import Model, Selection, Key, Fault, require
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class Run(Model):
     selection: Selection
     run_id: Key
-    provider: Literal["ollama", "openrouter"]
+    provider: Literal["ollama", "openrouter", "gemini"]
     model: Annotated[str, Field(pattern=r"^[a-zA-Z0-9._:/-]{1,128}$")]
     consent_cloud_text: bool = False
-    max_calls: Annotated[int, Field(ge=1, le=5)] = 3
+    consent_cloud_media: bool = False
+    include_frames: bool = True
+    include_audio: bool = False
+    max_calls: Annotated[int, Field(ge=1, le=6)] = 3
     max_context: Annotated[int, Field(ge=4096, le=131072)] = 49152
     resume: bool = False
 
@@ -67,47 +80,137 @@ def rank(packet, raw):
     return dict(accepted=accepted, rejected=rejected)
 
 
-def provider(api, req):
+def _extract_audio_snippet_b64(video_or_audio_path: Path, start_sec: float, duration_sec: float) -> tuple[str, str] | None:
+    """Extract a compact 16kHz mono MP3 audio snippet (<= 60s) for Gemini native audio understanding."""
+    dur = min(60.0, max(1.0, float(duration_sec)))
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                "-ss", f"{max(0.0, start_sec):.3f}", "-t", f"{dur:.3f}",
+                "-i", str(video_or_audio_path),
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
+                "-f", "mp3", "pipe:1",
+            ],
+            timeout=20,
+            creationflags=NO_WINDOW,
+            stderr=subprocess.DEVNULL,
+        )
+        if raw and len(raw) <= 600_000:
+            return ("audio/mp3", base64.b64encode(raw).decode("ascii"))
+    except Exception:
+        return None
+    return None
+
+
+def _extract_window_media(service, packet, req, caps):
+    """Build contact sheet frames and optional audio clip using existing VANTA media tools."""
+    images_b64 = []
+    audio_clips = []
+    want_images = bool(caps.get("images") and req.include_frames)
+    want_audio = bool(caps.get("audio") and req.include_audio)
+    if not want_images and not want_audio:
+        return images_b64, audio_clips
+    project = service.store.get_project(packet["source_id"])
+    if not project:
+        return images_b64, audio_clips
+    lo_s = packet["window_ms"][0] / 1000.0
+    hi_s = packet["window_ms"][1] / 1000.0
+    span = max(0.5, hi_s - lo_s)
+    if want_images:
+        try:
+            vpath = media.video(project, service.roots())
+            n_frames = 6 if span >= 12 else 3
+            step = span / n_frames
+            times = [round(min(hi_s - 0.05, lo_s + (i + 0.5) * step), 3) for i in range(n_frames)]
+            res = media.frames(vpath, times, sheet=True)
+            images_b64 = list(res.get("_images") or [])[:2]
+        except Exception:
+            images_b64 = []
+    if want_audio:
+        try:
+            apath = Path(project["audio_path"]) if project.get("audio_path") and Path(project["audio_path"]).is_file() else media.video(project, service.roots())
+            clip = _extract_audio_snippet_b64(apath, lo_s, span)
+            if clip:
+                audio_clips = [clip]
+        except Exception:
+            audio_clips = []
+    return images_b64, audio_clips
+
+
+def provider_with_caps(api, req):
+    """Resolve strict Free-Only LLM client, context limit, and verified multimodal capabilities."""
     settings = api.load_settings()
     default = providers.PROVIDER_DEFAULTS[req.provider]["base_url"]
     require(settings.get("ai_provider") == req.provider and settings.get("ai_model") == req.model and
             (settings.get("ai_base_url") or default).rstrip("/") == default, "provider_mismatch")
     cfg = providers.LLMConfig(settings["ai_mode"], req.provider, req.model, default, True, strict_route=True)
     client = providers.UnifiedLLMClient(cfg, api.secrets)
-    if req.provider == "openrouter":
+    caps = dict(text=True, images=False, audio=False, video=False)
+    if req.provider == "gemini":
+        require(req.consent_cloud_text and cfg.mode in ("hybrid", "cloud")
+                and providers._is_gemini_model_verified_free(req.model)
+                and api.secrets.get_secret("gemini_api_key", env_fallback=None), "free_only")
+        live = client.list_models(free_only=True)
+        require(live.get("ok") and live.get("live") and live.get("free_verified")
+                and req.model in live.get("models", []), "unverified_free")
+        limit = (live.get("context_lengths") or {}).get(req.model) or 131072
+        if req.consent_cloud_media:
+            caps["images"] = req.model in (live.get("multimodal_models") or [])
+            caps["audio"] = req.model in (live.get("audio_models") or [])
+    elif req.provider == "openrouter":
         require(req.consent_cloud_text and cfg.mode in ("hybrid", "cloud") and req.model.endswith(":free")
-                and api.secrets.get_secret("openrouter_api_key"), "free_only")
+                and api.secrets.get_secret("openrouter_api_key", env_fallback=None), "free_only")
         live = client.list_models(free_only=True)
         require(live.get("ok") and live.get("live") and live.get("free_verified")
                 and req.model in live.get("models", []), "unverified_free")
         limit = live["context_lengths"].get(req.model)
+        if req.consent_cloud_media:
+            caps["images"] = req.model in (live.get("multimodal_models") or [])
     else:
         require("cloud" not in req.model.lower(), "free_only")
         with httpx.Client(timeout=5, trust_env=False) as http:
             response = http.post(default.removesuffix("/v1") + "/api/show", json={"model": req.model})
             response.raise_for_status()
             info = response.json()
+        model_caps = info.get("capabilities") or []
         require(not info.get("remote_host") and not info.get("remote_model") and
-                "completion" in info.get("capabilities", []), "unverified_local")
+                "completion" in model_caps, "unverified_local")
         lengths = [v for k, v in info["model_info"].items() if k.endswith(".context_length")]
         limit = min(lengths) if lengths else None
+        caps["images"] = "vision" in model_caps
     require(type(limit) is int and limit > 0, "unknown_context")
-    return client, min(req.max_context, limit)
+    return client, min(req.max_context, limit), caps
 
 
-def messages(packet, chosen, limit):
+def provider(api, req):
+    client, limit, _ = provider_with_caps(api, req)
+    return client, limit
+
+
+_DEFAULT_PROVIDER = provider
+
+
+def messages(packet, chosen, limit, media_caps=None):
     store = packet["skill"]
+    mc = media_caps or dict(text=True, images=False, audio=False, video=False)
     schema = store["schema"] if chosen else Ranking.model_json_schema()
-    task = ("Return one ClipPlan. Cite exact evidence objects for all selected IDs. Keep the entire selected "
-            "interval as a protected beat. Use integer ms, static contain framing, original dialogue, no music. "
-            "Use the supplied revision, source and selection. Empty captions/effects are allowed."
-            if chosen else "Rank only compelling stories. Return candidates=[] for routine gameplay or insufficient evidence. "
-            "Use the six 0–4 axes HLT-02. Unknown optional scores are null. Cite exact IDs.")
+    task = (
+        "Return one ClipPlan JSON matching response_schema. Cite exact evidence objects for all selected IDs. "
+        "Keep the entire selected interval as a protected beat. Use integer ms, preserve speech boundaries, "
+        "choose optimal layout (blur_backdrop/fit_16_9/top_cam/freeform), optional dynamic_framing, caption_style, "
+        "and restrained SFX cues only when they genuinely enhance the moment. Use the supplied revision, source and selection."
+        if chosen
+        else "Analyze dialogue, humor, sarcasm, provocation, emotional reactions, webcam expressions (if images attached), "
+        "audio tone (if audio attached), and game context. Rank only compelling moments. Return candidates=[] for routine "
+        "gameplay or insufficient evidence. Use the six 0–4 axes HLT-02. Unknown optional scores are null. Cite exact IDs."
+    )
     trusted = dict(task=task, response_schema=schema, skill=store["instructions"], modules=store["modules"],
                    capabilities=packet["capabilities"], selection=packet["selection"],
                    speech_bounds=packet["speech_bounds"], revision=packet["revision"], source_id=packet["source_id"],
                    source_duration_ms=packet["source_duration_ms"],
-                   model_input=dict(text=True, audio=False, images=False, video=False, tools=False,
+                   model_input=dict(text=True, audio=bool(mc.get("audio")), images=bool(mc.get("images")),
+                                    video=False, tools=False,
                                     schema="prompt + local validation", context_limit=limit))
     data = dict(selected=chosen, **{k: packet[k] for k in
                 ("evidence", "game", "candidates", "missing", "truncated", "window_ms")})
@@ -200,16 +303,32 @@ class Runs:
             while m["calls"] < req.max_calls:
                 check()
                 save(stage)
-                client, limit = provider(self.service.api, req)
-                prompt = messages(packet, chosen, limit)
+                if provider is _DEFAULT_PROVIDER:
+                    client, limit, mcaps = provider_with_caps(self.service.api, req)
+                else:
+                    res = provider(self.service.api, req)
+                    if len(res) == 3:
+                        client, limit, mcaps = res
+                    else:
+                        client, limit = res
+                        mcaps = dict(text=True, images=False, audio=False, video=False)
+                images_b64, audio_clips = _extract_window_media(self.service, packet, req, mcaps)
+                actual_caps = dict(text=True, images=bool(images_b64), audio=bool(audio_clips), video=False)
+                prompt = messages(packet, chosen, limit, media_caps=actual_caps)
                 # Conservative UTF-8 byte upper budget plus output and chat envelope.
                 require(sum(len(x["content"].encode()) for x in prompt)+4352 <= limit, "context_limit")
                 check()
                 m["context_limit"] = limit
+                m["modalities"] = actual_caps
                 m["calls"] += 1
                 save(stage)
                 try:
-                    response = client.chat(prompt, temperature=.1, max_tokens=4096, use_cache=False, json_mode=True)
+                    chat_kw = dict(temperature=.1, max_tokens=4096, use_cache=False, json_mode=True)
+                    if images_b64:
+                        chat_kw["images_b64"] = images_b64
+                    if audio_clips:
+                        chat_kw["audio_clips"] = audio_clips
+                    response = client.chat(prompt, **chat_kw)
                 except (providers.QuotaExhaustedError, httpx.HTTPStatusError) as exc:
                     wait = max(retry_delay(exc), 2**(m["calls"]-1)) + random.random()
                     m["retry_at"] = time.time() + wait
