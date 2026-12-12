@@ -19,8 +19,19 @@ export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:st
   const [selection,setSelection] = useState<string[]>([])
   const [plan,setPlan] = useState<Preview>()
   const [busy,setBusy] = useState(false)
+  const [legacyInfo,setLegacyInfo] = useState<string>('')
   const dialog = useRef<HTMLDialogElement>(null)
   const load = () => api.library().then(r=>{setRows(r.projects); setTotal(r.bytes)}).catch(e=>setError(e.message))
+  const importLegacy = async () => {
+    setBusy(true); setError(''); setLegacyInfo('Копирование и проверка SHA-256...')
+    try {
+      const res = await api.legacyImport()
+      setLegacyInfo(`Импортировано проектов: ${res.imported_projects}, проверено файлов по SHA-256: ${res.verified_sha256} (оригиналы сохранены).`)
+      await load()
+    } catch(e:any) {
+      setError(e.message); setLegacyInfo('')
+    } finally { setBusy(false) }
+  }
   useEffect(()=>{void load()},[])
   useEffect(()=>{if(plan)dialog.current?.showModal()},[plan])
   const visible = rows.filter(p=>p.archived===archive && (!filter || filter===p.state) && p.title.toLowerCase().includes(query.toLowerCase()))
@@ -58,6 +69,17 @@ export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:st
       {!!selection.length && <button className="danger" onClick={()=>prepare(selection,'delete')}>Удалить выбранные ({selection.length})</button>}
     </div>
     {error && <p role="alert">{error}</p>}
+    {legacyInfo && <div className="card" style={{ padding:'10px 14px', fontSize:12, color:'#9de0b5' }}>{legacyInfo}</div>}
+    {!archive && rows.some(p=>p.state==='blocked') && (
+      <div className="card" style={{ padding:'10px 14px', display:'flex', justifyContent:'space-between', alignItems:'center', gap:10, flexWrap:'wrap', borderColor:'rgba(245,158,11,0.45)' }}>
+        <span style={{ fontSize:12, color:'#fbbf24' }}>
+          Обнаружены старые проекты вне текущей библиотеки ({rows.filter(p=>p.state==='blocked').length}). Выполните безопасный импорт с проверкой SHA-256 (оригиналы не удаляются).
+        </span>
+        <button className="primary" disabled={busy} onClick={importLegacy}>
+          {busy ? 'Импорт...' : 'Импортировать старые проекты (SHA-256)'}
+        </button>
+      </div>
+    )}
     {!visible.length && <p>{archive?'Здесь будут проекты после действия «Завершить проект».':'Проекты не найдены.'}</p>}
     <div className="project-shelf">{visible.map(p=>{
       const locked = ['busy','blocked'].includes(p.state)

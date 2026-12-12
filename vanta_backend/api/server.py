@@ -820,7 +820,23 @@ def get_project_ep(project_id: str) -> dict[str, Any]:
         tr = json.loads(Path(tp).read_text(encoding="utf-8"))
         transcript_preview = (tr.get("segments") or [])[:250]
     clips = store.list_clips(project_id)
-    return {"project": proj, "heatmap": heatmap, "transcript": transcript_preview, "clips": clips}
+    vp_str = str(proj.get("video_path") or "")
+    src_path = Path(vp_str) if vp_str else None
+    src_available = False
+    if src_path and src_path.is_file():
+        try:
+            if src_path.parent.name == project_id and src_path.parent.parent.name.lower() == "projects":
+                src_path = PROJECTS_DIR / project_id / src_path.name
+            src_available = src_path.is_file() and src_path.resolve().is_relative_to(PROJECTS_DIR.resolve())
+        except OSError:
+            src_available = False
+    return {
+        "project": proj,
+        "source_available": src_available,
+        "heatmap": heatmap,
+        "transcript": transcript_preview,
+        "clips": clips,
+    }
 
 
 @app.post("/api/projects/{project_id}/search")
@@ -969,9 +985,13 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     if not clip:
         raise HTTPException(404, "Clip not found")
     proj = store.get_project(clip["project_id"])
-    if not proj or not proj.get("video_path"):
-        raise HTTPException(404, "Source video missing")
-    tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") else {"segments": []}
+    if not proj or not proj.get("video_path") or not Path(proj["video_path"]).is_file():
+        raise HTTPException(
+            409,
+            "Исходное видео проекта удалено (проект завершён или исходник перемещён). "
+            "Повторный рендер невозможен, но готовый MP4 клипа сохранён и доступен для просмотра.",
+        )
+    tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") and Path(proj["transcript_path"]).is_file() else {"segments": []}
     tl_existing = dict(clip.get("timeline") or {})
     if tl_existing.get("native_version"):
         if tl_existing.get("native_clipmaster"):
@@ -983,6 +1003,24 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
         cur_ver = int(tl_existing["native_version"])
         plan = editing.validate(editing.read_plan(clip), float(proj.get("duration") or 0.0))
         opts = editing.render_args(plan, tr if plan["add_subtitles"] else {})
+        # Preserve Studio-authored overlays, custom banners (e.g. custom nick/opacity), custom subtitles & cuts
+        eff_overlays = req.overlays if req.overlays is not None else tl_existing.get("overlays")
+        if eff_overlays:
+            opts["overlays"] = eff_overlays
+        eff_cuts = req.cut_ranges if req.cut_ranges is not None else tl_existing.get("cut_ranges")
+        if eff_cuts:
+            opts["cut_ranges"] = eff_cuts
+        eff_custom_subs = req.custom_subtitles or tl_existing.get("custom_subtitles")
+        if eff_custom_subs:
+            opts["custom_subtitles"] = eff_custom_subs
+        if req.remove_silence:
+            opts["remove_silence"] = True
+        studio_banners = req.banners if req.banners is not None else tl_existing.get("banners")
+        if studio_banners:
+            opts["banners"] = [b for b in studio_banners if b.get("visible", True) is not False]
+        studio_stickers = req.stickers if req.stickers is not None else tl_existing.get("stickers")
+        if studio_stickers:
+            opts["stickers"] = [s for s in studio_stickers if s.get("visible", True) is not False]
         rid = uuid.uuid4().hex[:12]
         folder = EXPORTS_DIR / "native" / rid
         folder.mkdir(parents=True, exist_ok=True)

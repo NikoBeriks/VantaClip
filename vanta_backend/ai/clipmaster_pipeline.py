@@ -1,4 +1,4 @@
-"""VANTA ClipMaster 1.4.0-dev — Automatic Multi-Stage Full-Stream Pipeline.
+"""VANTA ClipMaster 1.4.0-rc.2 — Automatic Multi-Stage Full-Stream Pipeline.
 
 Provides end-to-end automated analysis and professional montage for Twitch VODs and
 local videos without manual window selection:
@@ -175,7 +175,7 @@ def _build_multimodal_batch_ranking_prompt(
     """Construct a compact, token-efficient prompt to evaluate up to 12 stream candidates in 1 API call."""
     skill_data = cm.skill({"comedy": "humor and sarcasm", "story": "narrative completeness"})
     system_payload = {
-        "role": "VANTA ClipMaster 1.4.0-dev Stream Highlight Director",
+        "role": "VANTA ClipMaster 1.4.0-rc.2 Stream Highlight Director",
         "skill_version": skill_data["version"],
         "rules": [
             "Evaluate each candidate on 6 axes (0-4): meaning, surprise, reaction, standalone, boundaries, evidence_quality.",
@@ -309,15 +309,23 @@ def _build_clipmaster_plan_for_candidate(
     if enable_sfx and sfx_hint in cm.SFX_STYLES and total_ms >= 4000:
         sfx_cues.append({"at_ms": 180, "style": sfx_hint, "reason": f"accent_{category}"})
 
-    # Subtitle style tuned to moment vibe
+    # Subtitle style tuned to moment vibe (with keyword highlight & readable sizing)
     sub_preset = str(candidate.get("subtitle_preset") or "")
-    if sub_preset not in (packet["capabilities"].get("subtitle_presets") or []):
-        sub_preset = "viral_white_yellow" if category in ("funny_dialogue", "sarcasm", "provocation") else "active_word_pill"
+    avail_presets = packet["capabilities"].get("subtitle_presets") or []
+    if sub_preset not in avail_presets:
+        if category in ("funny_dialogue", "sarcasm"):
+            sub_preset = "viral_white_yellow" if "viral_white_yellow" in avail_presets else "active_word_pill"
+        elif category in ("provocation", "unexpected"):
+            sub_preset = "pill_viral_yellow" if "pill_viral_yellow" in avail_presets else "active_word_pill"
+        elif category == "game_clutch":
+            sub_preset = "active_word_pill"
+        else:
+            sub_preset = "competitor_clean_bold" if "competitor_clean_bold" in avail_presets else "active_word_pill"
 
     caption_style = {
         "preset": sub_preset,
-        "scale": 1.15 if aspect == "9:16" else 1.0,
-        "bottom": 0.27 if aspect == "9:16" else 0.24,
+        "scale": 1.15 if aspect == "9:16" else (1.05 if aspect == "1:1" else 0.96),
+        "bottom": 0.27 if aspect == "9:16" else (0.14 if aspect == "1:1" else 0.12),
         "highlight": None,
     }
 
@@ -327,6 +335,34 @@ def _build_clipmaster_plan_for_candidate(
         "add_zoom": bool(category in ("emotional_reaction", "unexpected", "game_clutch") and not webcam_present),
         "game_zoom": 1.08 if (aspect == "9:16" and not webcam_present) else 1.0,
     }
+
+    # Restrained contextual sticker: max 1 sticker only when motion enabled AND high-impact moment
+    effects = []
+    avail_fx = packet["capabilities"].get("effects") or []
+    cand_score = float(candidate.get("score") or 0.0)
+    if enable_motion and avail_fx and total_ms >= 10000 and cand_score >= 76.0:
+        preferred_fx = (
+            "laugh_cry" if category in ("funny_dialogue", "sarcasm")
+            else "fire_hype" if category in ("game_clutch", "emotional_reaction")
+            else "shock_wow" if category == "unexpected"
+            else None
+        )
+        if preferred_fx and preferred_fx in avail_fx:
+            fx_in = min(1500, total_ms // 5)
+            fx_out = min(total_ms - 500, fx_in + 3200)
+            if fx_out > fx_in + 500:
+                effects.append({
+                    "preset_id": preferred_fx,
+                    "asset_id": None,
+                    "animation": "pop" if "pop" in (packet["capabilities"].get("animations") or []) else (packet["capabilities"].get("animation") or "fade"),
+                    "in_ms": int(fx_in),
+                    "out_ms": int(fx_out),
+                    "x": 0.80 if aspect == "9:16" else 0.86,
+                    "y": 0.21 if aspect == "9:16" else 0.16,
+                    "scale": 0.78,
+                })
+
+    transition = "fade" if category in ("emotional_reaction", "story") and total_ms >= 12000 else "none"
 
     brand_id = packet["capabilities"].get("brand_profile_id") if enable_brand else None
     limitations = []
@@ -353,7 +389,7 @@ def _build_clipmaster_plan_for_candidate(
         "protected_beats": protected_beats,
         "framing": framing,
         "captions": captions,
-        "effects": [],
+        "effects": effects,
         "audio": {
             "music_asset_id": None,
             "dialogue_priority": True,
@@ -365,7 +401,7 @@ def _build_clipmaster_plan_for_candidate(
         "layout": layout,
         "dynamic_framing": dynamic_framing,
         "caption_style": caption_style,
-        "transition": "none",
+        "transition": transition,
         "brand_profile_id": brand_id,
         "limitations": limitations,
     }
@@ -392,7 +428,7 @@ def _pipeline(
     consent_cloud_media: bool = False,
     enable_captions: bool = True,
     enable_sfx: bool = True,
-    enable_brand: bool = False,
+    enable_brand: bool = True,
     enable_motion: bool = False,
     enable_dynamic_framing: bool = True,
     auto_render: bool = True,
@@ -400,7 +436,7 @@ def _pipeline(
     progress_cb: Callable[[str, float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Run the full automated VANTA ClipMaster 1.4.0-dev pipeline on a Twitch VOD or local video."""
+    """Run the full automated VANTA ClipMaster 1.4.0-rc.2 pipeline on a Twitch VOD or local video."""
     t_start = time.monotonic()
     cp = checkpoint if checkpoint is not None else {}
     run_id = cp.setdefault("run_id","cmrun_" + uuid.uuid4().hex[:10])
@@ -811,6 +847,47 @@ def _pipeline(
                     desktop_source=desktop_source, desktop_end_ms=end_ms,
                 )
                 ver = applied["version"]
+                # Auto-attach explicit editable Twitch banner from saved streamer profile (no duplicates)
+                if enable_brand and settings.get("auto_twitch_banner", True):
+                    handles = editing.profile()
+                    if handles.get("twitch_nick", "").strip():
+                        saved_c = store.get_clip(clip_id)
+                        if saved_c and "native_plan" in (saved_c.get("timeline") or {}):
+                            tl_c = dict(saved_c["timeline"])
+                            nplan = dict(tl_c["native_plan"])
+                            layers = list(nplan.get("layers") or [])
+                            if not any(l.get("kind") == "banner" for l in layers):
+                                chosen_l = str(nplan.get("layout") or "blur_backdrop")
+                                total_s = round(editing.duration(nplan["segments"]), 4)
+                                if aspect == "16:9":
+                                    bx, by, bscale, bpreset = 0.16, 0.10, 0.82, "twitch_black_white"
+                                elif aspect == "1:1":
+                                    bx, by, bscale, bpreset = 0.50, 0.10, 0.90, "twitch_purple_white"
+                                elif chosen_l in ("blur_backdrop", "fit_16_9"):
+                                    bx, by, bscale, bpreset = 0.50, 0.21, 0.95, "twitch_purple_white"
+                                elif chosen_l in ("top_cam", "fixed_split", "dual_cam"):
+                                    bx, by, bscale, bpreset = 0.50, 0.37, 0.88, "twitch_purple_white"
+                                else:
+                                    bx, by, bscale, bpreset = 0.36, 0.14, 0.88, "twitch_purple"
+                                layers.append(dict(
+                                    kind="banner", preset=bpreset, animation="ease_out_slide",
+                                    start=0.0, end=total_s, x=bx, y=by, scale=bscale,
+                                ))
+                                nplan["layers"] = layers
+                                nplan["rotate_banners"] = False
+                                nplan = editing.validate(nplan, float(proj.get("duration") or total_s + 1.0))
+                                tl_c["native_plan"] = nplan
+                                tl_c["native_version"] = ver + 1
+                                tl_c.update(editing.project_to_studio(nplan))
+                                store.save_clip(
+                                    project_id=project_id, clip_id=clip_id, title=saved_c["title"],
+                                    start_time=saved_c["start_time"], end_time=saved_c["end_time"],
+                                    layout=nplan["layout"], aspect=nplan["aspect"],
+                                    timeline=tl_c, export_path=saved_c.get("export_path"),
+                                    thumbnail_path=saved_c.get("thumbnail_path"),
+                                    expected_version=ver,
+                                )
+                                ver += 1
 
             clip_record: dict[str, Any] = {
                 "clip_id": clip_id,

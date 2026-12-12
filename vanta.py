@@ -31,13 +31,14 @@ def worker(args):
         from vanta_backend.native.gateway import Gateway
 
         server = uvicorn.Server(uvicorn.Config(api.app, host=bridge.HOST, port=port, log_level="warning",
-                                             proxy_headers=False, access_log=False))
+                                             proxy_headers=False, access_log=False,
+                                             timeout_graceful_shutdown=5))
         api.app.state.gateway = Gateway(api, port, server, args.headless)
         try:
             server.run(sockets=[sock])
         finally:
-            api._EXECUTOR.shutdown(wait=True)
             bridge.DESCRIPTOR.unlink(missing_ok=True)
+            api._EXECUTOR.shutdown(wait=True)
 
 
 def main():
@@ -50,13 +51,28 @@ def main():
         os.environ["VANTA_DATA_DIR"] = str(DATA_DIR.resolve())
     os.chdir(BASE_DIR)
     ensure_dirs()
-    if sys.stdout is None or sys.stderr is None:
+    gui_mode = sys.stdout is None or sys.stderr is None
+    if gui_mode:
         sys.stdout = sys.stderr = open(LOGS_DIR / "desktop_runtime.log", "a", encoding="utf-8", buffering=1)
     if args.worker or args.headless:
         worker(args)
         return
 
-    port = bridge.connect(args.port)
+    try:
+        port = bridge.connect(args.port)
+    except OSError as exc:
+        if gui_mode and os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"Не удалось подключиться к фоновому серверу {APP_NAME}:\n{exc}\n\nПроверьте лог: {LOGS_DIR / 'desktop_runtime.log'}",
+                    APP_NAME,
+                    0x10,
+                )
+            except Exception:
+                pass
+        raise
     sid = secrets.token_hex(16)
 
     def signal(op):
@@ -87,7 +103,10 @@ def main():
                 signal("keep")
     finally:
         stop.set()
-        signal("leave")
+        try:
+            signal("leave")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

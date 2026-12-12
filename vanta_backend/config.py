@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "VANTA Clips"
-APP_VERSION = "1.4.0-rc.1"
+APP_VERSION = "1.4.0-rc.2"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("VANTA_DATA_DIR", BASE_DIR / "vanta_data_dev_140")).resolve()
@@ -44,6 +44,7 @@ DEFAULT_SETTINGS: dict = {
     "use_cuda": True,
     "use_nvenc": True,
     "default_aspect": "9:16",
+    "auto_twitch_banner": True,
     "silence_threshold_db": -38.0,
     "min_silence_duration": 0.45,
     "telegram_chat_id": "",

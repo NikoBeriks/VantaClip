@@ -266,3 +266,166 @@ def apply(store, ids, action, token):
             db.rollback()
             recover(db)
         return {"ok": True, "bytes": manifest["bytes"], "operation": op}
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_inside_dir(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def scan_legacy_external(store) -> dict:
+    """Detect projects/clips pointing to files outside current DATA_DIR (e.g. dev vanta_data)."""
+    from ..config import PROJECTS_DIR as _PROJ_DIR, EXPORTS_DIR as _EXP_DIR, DATA_DIR as _DATA_DIR
+    external_projects = []
+    with _connect(store.db_path) as db:
+        for p in db.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall():
+            pid = p["id"]
+            proj_files = []
+            for col in ("video_path", "audio_path", "chat_path", "transcript_path"):
+                raw = p[col]
+                if not raw:
+                    continue
+                src = Path(raw)
+                if not _is_inside_dir(src, _DATA_DIR):
+                    proj_files.append({
+                        "table": "projects", "id": pid, "col": col, "src": str(src),
+                        "exists": src.is_file() and not src.is_symlink(),
+                        "bytes": src.stat().st_size if src.is_file() else 0,
+                        "dst": str(_PROJ_DIR / pid / src.name),
+                    })
+            clip_files = []
+            for c in db.execute("SELECT id, export_path, thumbnail_path FROM clips WHERE project_id=?", (pid,)).fetchall():
+                cid = c["id"]
+                for col in ("export_path", "thumbnail_path"):
+                    raw = c[col]
+                    if not raw:
+                        continue
+                    src = Path(raw)
+                    if not _is_inside_dir(src, _DATA_DIR):
+                        clip_files.append({
+                            "table": "clips", "id": cid, "col": col, "src": str(src),
+                            "exists": src.is_file() and not src.is_symlink(),
+                            "bytes": src.stat().st_size if src.is_file() else 0,
+                            "dst": str(_EXP_DIR / pid / src.name),
+                        })
+            if proj_files or clip_files:
+                external_projects.append({
+                    "id": pid,
+                    "title": p["title"],
+                    "files": proj_files + clip_files,
+                    "bytes": sum(f["bytes"] for f in proj_files + clip_files if f["exists"]),
+                    "missing": sum(1 for f in proj_files + clip_files if not f["exists"]),
+                })
+    return {
+        "count": len(external_projects),
+        "projects": external_projects,
+        "total_bytes": sum(x["bytes"] for x in external_projects),
+    }
+
+
+def import_legacy_external(store) -> dict:
+    """Safely copy external legacy project/clip files into DATA_DIR with SHA-256 verification and transactional DB update.
+
+    Originals outside DATA_DIR are NEVER modified or deleted. Path security (media.inside) remains intact.
+    """
+    import shutil as _shutil
+    from ..config import DATA_DIR as _DATA_DIR
+
+    scan_res = scan_legacy_external(store)
+    if not scan_res["projects"]:
+        return {"ok": True, "imported_projects": 0, "copied_files": 0, "verified_sha256": 0, "skipped_missing": 0}
+
+    copied = 0
+    verified = 0
+    skipped_missing = 0
+    updates: list[tuple[str, str, str, str]] = []
+    audit_entries: list[dict] = []
+    src_hash_cache: dict[str, str] = {}
+
+    for proj in scan_res["projects"]:
+        for item in proj["files"]:
+            src = Path(item["src"])
+            dst = Path(item["dst"])
+            if not item["exists"] or not src.is_file() or src.is_symlink():
+                skipped_missing += 1
+                continue
+            media.inside(dst, _DATA_DIR)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src_key = str(src.resolve())
+            src_sha = src_hash_cache.get(src_key)
+            if src_sha is None:
+                src_sha = _sha256_file(src)
+                src_hash_cache[src_key] = src_sha
+
+            if dst.is_file() and _sha256_file(dst) == src_sha:
+                verified += 1
+            else:
+                tmp = dst.with_suffix(dst.suffix + ".vanta_import_tmp")
+                try:
+                    _shutil.copy2(src, tmp)
+                    dst_sha = _sha256_file(tmp)
+                    if dst_sha != src_sha:
+                        tmp.unlink(missing_ok=True)
+                        raise RuntimeError(f"SHA-256 mismatch while importing {src.name}")
+                    tmp.replace(dst)
+                    copied += 1
+                    verified += 1
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+
+            if item["col"] == "export_path":
+                src_ass = src.with_suffix(".ass")
+                if src_ass.is_file() and not src_ass.is_symlink():
+                    dst_ass = dst.with_suffix(".ass")
+                    media.inside(dst_ass, _DATA_DIR)
+                    ass_sha = _sha256_file(src_ass)
+                    if not (dst_ass.is_file() and _sha256_file(dst_ass) == ass_sha):
+                        tmp_ass = dst_ass.with_suffix(".ass.vanta_import_tmp")
+                        _shutil.copy2(src_ass, tmp_ass)
+                        if _sha256_file(tmp_ass) != ass_sha:
+                            tmp_ass.unlink(missing_ok=True)
+                            raise RuntimeError(f"SHA-256 mismatch while importing {src_ass.name}")
+                        tmp_ass.replace(dst_ass)
+
+            updates.append((item["table"], item["col"], str(dst), item["id"]))
+            audit_entries.append({"src": str(src), "dst": str(dst), "sha256": src_sha})
+
+    op_id = "leg_" + uuid4().hex[:12]
+    with _connect(store.db_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for table, col, new_path, row_id in updates:
+                if table == "projects" and col in ("video_path", "audio_path", "chat_path", "transcript_path"):
+                    db.execute(f"UPDATE projects SET {col}=? WHERE id=?", (new_path, row_id))
+                elif table == "clips" and col in ("export_path", "thumbnail_path"):
+                    db.execute(f"UPDATE clips SET {col}=? WHERE id=?", (new_path, row_id))
+            if _has_table(db, "file_operations"):
+                db.execute(
+                    "INSERT INTO file_operations VALUES(?,?,?,?)",
+                    (op_id, "legacy_imported", json.dumps({"entries": audit_entries}), time.time()),
+                )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+    return {
+        "ok": True,
+        "op_id": op_id,
+        "imported_projects": len(scan_res["projects"]),
+        "copied_files": copied,
+        "verified_sha256": verified,
+        "skipped_missing": skipped_missing,
+    }

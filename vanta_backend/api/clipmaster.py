@@ -131,7 +131,7 @@ class AutoStreamRequest(Model):
     consent_cloud_media: bool = False
     enable_captions: bool = True
     enable_sfx: bool = True
-    enable_brand: bool = False
+    enable_brand: bool = True
     enable_motion: bool = False
     enable_dynamic_framing: bool = True
     auto_render: bool = True

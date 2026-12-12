@@ -26,7 +26,9 @@ from .downloader import probe_media, extract_audio_wav
 
 VOD = re.compile(r"https://(?:www\.)?twitch\.tv/videos/([0-9]{1,20})(?:[?#].*)?")
 NO_WINDOW = getattr(subprocess,"CREATE_NO_WINDOW",0)
-TEMP = re.compile(r"(?:\d+\.ts(?:\.part)?|input\.m3u8|audio_16k(?:\.tmp)?\.wav|proxy\.mp4|frames\.raw|cut\.mp4)")
+TEMP = re.compile(r"(?:(?:a_)?\d+\.(?:ts|mp4|m4s)(?:\.part)?|(?:a_)?init_\d+\.mp4(?:\.part)?|(?:audio_)?input\.m3u8|audio_16k(?:\.tmp)?\.wav|proxy\.mp4|frames\.raw|cut\.mp4)")
+SAFE_SEG_NAME = re.compile(r"^[a-zA-Z0-9_]+\.(?:ts|mp4|m4s)$")
+MAP_URI_RE = re.compile(r'URI="([^"]+)"')
 WORKER = BASE_DIR / "bin" / "vanta-stream-worker.exe"
 
 
@@ -48,19 +50,35 @@ class Segment:
     end: Decimal
     epoch: int
     url: str
+    map_url: str | None = None
 
 
 def parse(text, base):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or lines[0] != "#EXTM3U" or "#EXT-X-ENDLIST" not in lines:
-        raise StreamError("Требуется завершённая VOD-запись Twitch")
-    start, epoch, pending = Decimal(0), 0, None
+        raise StreamError("Требуется завершённая VOD-запись Twitch (отсутствует EXT-X-ENDLIST).")
+    start, epoch, pending, current_map = Decimal(0), 0, None, None
     segments = []
+    unsupported_reasons = {
+        "#EXT-X-KEY:": "Зашифрованный HLS (EXT-X-KEY / DRM) не поддерживается в Smart Streaming. Используйте Full Download.",
+        "#EXT-X-BYTERANGE:": "HLS с байтовыми диапазонами (EXT-X-BYTERANGE) не поддерживается в Smart Streaming. Используйте Full Download.",
+        "#EXT-X-GAP": "HLS содержит пропуски (EXT-X-GAP) и не поддерживается в Smart Streaming. Используйте Full Download.",
+        "#EXT-X-STREAM-INF:": "Получен мастер-плейлист вместо медиа-плейлиста HLS. Используйте Full Download.",
+        "#EXT-X-PART:": "Низколатентный LL-HLS (EXT-X-PART) не поддерживается в Smart Streaming. Используйте Full Download.",
+        "#EXT-X-SKIP:": "Дельта-плейлист HLS (EXT-X-SKIP) не поддерживается в Smart Streaming. Используйте Full Download.",
+    }
     for line in lines[1:]:
-        if line.startswith(("#EXT-X-KEY:", "#EXT-X-BYTERANGE:", "#EXT-X-MAP:", "#EXT-X-GAP",
-                            "#EXT-X-STREAM-INF:", "#EXT-X-PART:", "#EXT-X-SKIP:")):
-            raise StreamError("Вариант HLS не поддерживается. Используйте полную загрузку при наличии доступа.")
-        if line == "#EXT-X-DISCONTINUITY":
+        for prefix, reason in unsupported_reasons.items():
+            if line.startswith(prefix):
+                raise StreamError(reason)
+        if line.startswith("#EXT-X-MAP:"):
+            if "BYTERANGE=" in line.upper():
+                raise StreamError("Инициализация HLS (EXT-X-MAP) с BYTERANGE не поддерживается в Smart Streaming. Используйте Full Download.")
+            m = MAP_URI_RE.search(line)
+            if not m:
+                raise StreamError("Некорректный тег EXT-X-MAP в плейлисте HLS.")
+            current_map = checked(urljoin(base, m.group(1)))
+        elif line == "#EXT-X-DISCONTINUITY":
             epoch += 1
         elif line.startswith("#EXTINF:"):
             try:
@@ -72,7 +90,7 @@ def parse(text, base):
         elif not line.startswith("#"):
             if not pending:
                 raise StreamError("Отсутствует EXTINF")
-            segments.append(Segment(start,start+pending,epoch,checked(urljoin(base,line))))
+            segments.append(Segment(start,start+pending,epoch,checked(urljoin(base,line)),current_map))
             start += pending
             pending = None
     if not segments or pending:
@@ -116,18 +134,28 @@ def discover(source, cancel):
     if proc.returncode:
         raise ConnectionError("Twitch VOD недоступен. Проверьте сеть и права доступа.")
     data = json.loads(raw)
-    variants = [f for f in data.get("formats",[]) if f.get("protocol","").startswith("m3u8")
-                and f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("height")]
-    if not variants:
-        raise StreamError("Нет разрешённого HLS-варианта с видео и аудио")
-    variants.sort(key=lambda f:(f["height"], f.get("fps") or 0, f.get("tbr") or 0))
-    return data.get("title","Twitch VOD"), min(variants,key=lambda f:abs(f["height"]-360)), variants[-1]
+    formats = [f for f in data.get("formats",[]) if f.get("protocol","").startswith("m3u8")]
+    muxed = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("height")]
+    if muxed:
+        muxed.sort(key=lambda f:(f["height"], f.get("fps") or 0, f.get("tbr") or 0))
+        return data.get("title","Twitch VOD"), min(muxed,key=lambda f:abs(f["height"]-360)), muxed[-1], None
+    # Support separate video-only + audio-only HLS variants
+    video_only = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") == "none" and f.get("height")]
+    audio_only = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    if video_only and audio_only:
+        video_only.sort(key=lambda f:(f["height"], f.get("fps") or 0, f.get("tbr") or 0))
+        audio_only.sort(key=lambda f:(f.get("abr") or f.get("tbr") or 0))
+        return data.get("title","Twitch VOD"), min(video_only,key=lambda f:abs(f["height"]-360)), video_only[-1], audio_only[-1]
+    raise StreamError("Нет разрешённого HLS-варианта с видео и аудио. Используйте Full Download.")
 
 
-def download_python(client, folder, urls, budget, cancel):
-    for i, url in enumerate(urls):
+def download_python(client, folder, urls, budget, cancel, names=None):
+    file_names = names if names is not None else [f"{i}.ts" for i in range(len(urls))]
+    if len(file_names) != len(urls) or not all(SAFE_SEG_NAME.fullmatch(n) for n in file_names):
+        raise StreamError("Некорректное имя сегмента HLS")
+    for url, fname in zip(urls, file_names):
         check_cancelled(cancel)
-        temp = folder / f"{i}.ts.part"
+        temp = folder / f"{fname}.part"
         with client.stream("GET", checked(url)) as resp:
             resp.raise_for_status()
             if resp.status_code != 200:
@@ -141,11 +169,15 @@ def download_python(client, folder, urls, budget, cancel):
                     file.write(block)
                 if not file.tell():
                     raise StreamError("Пустой сегмент")
-            temp.rename(temp.with_suffix(""))
+            temp.rename(folder / fname)
 
 
-def download_rust(folder, urls, budget, cancel):
+def download_rust(folder, urls, budget, cancel, names=None):
     cmd = dict(protocol=1, urls=urls, slots=limits()[0], budget=budget)
+    if names is not None:
+        if len(names) != len(urls) or not all(SAFE_SEG_NAME.fullmatch(n) for n in names):
+            raise StreamError("Некорректное имя сегмента HLS")
+        cmd["names"] = names
     env = {k:v for k,v in os.environ.items() if k.upper() in ("SYSTEMROOT","WINDIR","TEMP","TMP","SYSTEMDRIVE")}
     proc = subprocess.Popen([str(media.local(WORKER))], cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
@@ -209,6 +241,7 @@ class Stream:
         self.limit = min(4096,max(128,int(settings.get("stream_cache_mb",768)))) * 2**20
         self.client = httpx.Client(timeout=20, trust_env=False, follow_redirects=False)
         self.signature = None
+        self.audio_list = None
 
     def close(self):
         self.client.close()
@@ -217,25 +250,68 @@ class Stream:
         for attempt in range(3):
             try:
                 self.report("connecting",pct,"Подключение к Twitch")
-                title, low, high = discover(self.source,self.cancel)
+                title, low, high, audio_fmt = discover(self.source,self.cancel)
                 lists = []
                 for item in (low,high):
                     u = checked(item["url"])
                     res = self.client.get(u)
                     res.raise_for_status()
                     lists.append(parse(res.text,u))
+                audio_segs = None
+                if audio_fmt is not None:
+                    au = checked(audio_fmt["url"])
+                    ares = self.client.get(au)
+                    ares.raise_for_status()
+                    audio_segs = parse(ares.text, au)
                 a,b = lists
-                if abs(a[-1].end - b[-1].end) > Decimal(".25"):
-                    raise StreamError("Варианты HLS расходятся по длительности")
-                sig = hashlib.sha256(json.dumps([self.source,low.get("format_id"),high.get("format_id"),
-                    descriptor(a),descriptor(b)]).encode()).hexdigest()
+                if abs(a[-1].end - b[-1].end) > Decimal(".5"):
+                    raise StreamError("Варианты HLS расходятся по длительности. Используйте Full Download.")
+                if audio_segs is not None and abs(a[-1].end - audio_segs[-1].end) > Decimal(".5"):
+                    raise StreamError("Аудио- и видеодорожки HLS расходятся по длительности. Используйте Full Download.")
+                sig_payload = [self.source,low.get("format_id"),high.get("format_id"),
+                    descriptor(a),descriptor(b)]
+                if audio_segs is not None:
+                    sig_payload.append(descriptor(audio_segs))
+                sig = hashlib.sha256(json.dumps(sig_payload).encode()).hexdigest()
                 if self.signature and self.signature != sig:
                     raise StreamError("Таймлайн VOD изменился. Остановлено для сохранности планов.")
-                self.signature, self.title, self.lists = sig,title,lists
+                self.signature, self.title, self.lists, self.audio_list = sig,title,lists,audio_segs
                 self.duration = float(a[-1].end)
                 return
             except (httpx.HTTPError,ConnectionError,ValueError) as exc:
                 wait_retry(exc,attempt,self.cancel,lambda msg:self.report("connecting",pct,msg))
+
+    @staticmethod
+    def _build_local_playlist(segments, ext, prefix=""):
+        is_fmp4 = any(s.map_url for s in segments)
+        playlist = [
+            "#EXTM3U",
+            f"#EXT-X-VERSION:{6 if is_fmp4 else 3}",
+            "#EXT-X-TARGETDURATION:60",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+        ]
+        map_names: dict[str, str] = {}
+        urls: list[str] = []
+        names: list[str] = []
+        last_map = None
+        for i, s in enumerate(segments):
+            if i and s.epoch != segments[i - 1].epoch:
+                playlist.append("#EXT-X-DISCONTINUITY")
+                last_map = None
+            if s.map_url and s.map_url != last_map:
+                if s.map_url not in map_names:
+                    mname = f"{prefix}init_{len(map_names)}.mp4"
+                    map_names[s.map_url] = mname
+                    urls.append(s.map_url)
+                    names.append(mname)
+                playlist.append(f'#EXT-X-MAP:URI="{map_names[s.map_url]}"')
+                last_map = s.map_url
+            sname = f"{prefix}{i}.{ext}"
+            urls.append(s.url)
+            names.append(sname)
+            playlist.extend([f"#EXTINF:{s.end - s.start},", sname])
+        playlist.append("#EXT-X-ENDLIST")
+        return "\n".join(playlist) + "\n", urls, names, is_fmp4
 
     @contextmanager
     def materialize(self, group, full, pct, label):
@@ -245,6 +321,8 @@ class Stream:
         name = "cut.mp4" if full else "proxy.mp4"
         dest = folder / name
         try:
+            current = group
+            audio_current = None
             for attempt in range(3):
                 check_cancelled(self.cancel)
                 guard(self.cancel,lambda msg:self.report("segments",pct,msg))
@@ -253,36 +331,51 @@ class Stream:
                     current = [s for s in self.lists[int(full)] if start<=s.start<end]
                     if descriptor(current) != descriptor(group):
                         raise StreamError("Границы HLS изменились")
-                    urls = [s.url for s in current]
+                    v_ext = "mp4" if any(s.map_url for s in current) else "ts"
+                    v_m3u8, urls, names, v_is_fmp4 = self._build_local_playlist(current, v_ext, prefix="")
+                    a_m3u8, a_is_fmp4 = None, False
+                    if self.audio_list is not None:
+                        audio_current = [s for s in self.audio_list if s.end > start and s.start < end]
+                        if not audio_current:
+                            raise StreamError("Не найдены соответствующие аудиосегменты HLS")
+                        a_ext = "mp4" if any(s.map_url for s in audio_current) else "ts"
+                        a_m3u8, a_urls, a_names, a_is_fmp4 = self._build_local_playlist(audio_current, a_ext, prefix="a_")
+                        urls.extend(a_urls)
+                        names.extend(a_names)
                     budget = (min(self.limit,shutil.disk_usage(folder).free-512*2**20)-8*2**20)//2
                     if budget < 1:
                         raise StreamError("Недостаточно места для кэша")
                     self.report("segments",pct,label)
                     if WORKER.is_file() and os.environ.get("VANTA_RUST_WORKER", "1") != "0":
-                        download_rust(folder,urls,budget,self.cancel)
+                        download_rust(folder,urls,budget,self.cancel,names=names)
                     else:
-                        download_python(self.client,folder,urls,budget,self.cancel)
+                        download_python(self.client,folder,urls,budget,self.cancel,names=names)
                     break
                 except (httpx.HTTPError,StreamError) as exc:
                     wait_retry(exc,attempt,self.cancel,lambda msg:self.report("segments",pct,msg))
                     self.connect(pct)
-            playlist = ["#EXTM3U","#EXT-X-VERSION:3","#EXT-X-TARGETDURATION:60","#EXT-X-MEDIA-SEQUENCE:0"]
-            for i,s in enumerate(group):
-                if i and s.epoch != group[i-1].epoch:
-                    playlist.append("#EXT-X-DISCONTINUITY")
-                playlist.extend([f"#EXTINF:{s.end-s.start},",f"{i}.ts"])
-            playlist.append("#EXT-X-ENDLIST")
-            (folder/"input.m3u8").write_text("\n".join(playlist)+"\n",encoding="ascii")
-            cp = run_cancellable_subprocess(["ffmpeg","-v","error","-nostdin","-protocol_whitelist","file",
-                    "-i","input.m3u8","-map","0:v:0","-map","0:a:0","-c","copy","-bsf:a","aac_adtstoasc",
-                    "-fs",str(budget+4*2**20),name],self.cancel,cwd=str(folder),timeout=120)
+            (folder/"input.m3u8").write_text(v_m3u8,encoding="ascii")
+            ff_cmd = ["ffmpeg","-v","error","-nostdin","-protocol_whitelist","file","-i","input.m3u8"]
+            if a_m3u8 is not None:
+                (folder/"audio_input.m3u8").write_text(a_m3u8,encoding="ascii")
+                ff_cmd.extend(["-protocol_whitelist","file","-i","audio_input.m3u8","-map","0:v:0","-map","1:a:0","-c","copy"])
+                if not a_is_fmp4:
+                    ff_cmd.extend(["-bsf:a","aac_adtstoasc"])
+            else:
+                ff_cmd.extend(["-map","0:v:0","-map","0:a:0","-c","copy"])
+                if not v_is_fmp4:
+                    ff_cmd.extend(["-bsf:a","aac_adtstoasc"])
+            ff_cmd.extend(["-fs",str(budget+4*2**20),name])
+            cp = run_cancellable_subprocess(ff_cmd,self.cancel,cwd=str(folder),timeout=120)
             if cp.returncode or not dest.is_file():
-                raise StreamError("Не удалось собрать HLS без перекодирования")
+                raise StreamError("Не удалось собрать HLS без перекодирования. Используйте Full Download.")
             info = probe_media(dest)
-            if info["vcodec"]!="h264" or info["acodec"]!="aac" or abs(info["duration"]-float(end-start))>.25:
+            if info["vcodec"] not in ("h264","hevc") or info["acodec"]!="aac" or abs(info["duration"]-float(end-start))>.5:
                 raise StreamError("Нарушена синхронизация HLS или неподдерживаемые кодеки. Выберите Full Download.")
-            for f in folder.glob("*.ts"):
-                media.inside(f,folder).unlink()
+            for fname in names:
+                seg_p = folder / fname
+                if seg_p.exists():
+                    media.inside(seg_p,folder).unlink()
             yield dest
         finally:
             cleanup(folder)
@@ -364,7 +457,7 @@ class Stream:
                     with self.materialize(group,False,pct,"Сегменты · "+label) as video:
                         self.report("audio",pct,"Аудио · "+label)
                         wav = extract_audio_wav(video,folder/"audio_16k.wav",self.cancel)
-                        if abs(probe_media(wav)["duration"]-float(group[-1].end-group[0].start))>.25:
+                        if abs(probe_media(wav)["duration"]-float(group[-1].end-group[0].start))>.5:
                             raise StreamError("Расхождение длительности аудио и видео")
                         tr = transcribe_audio_chunked(wav,folder,model,lang,cancel_event=self.cancel,session=session,
                             identity=self.key(group),progress_cb=lambda _,m:self.report("transcribing",pct,label+" · "+m))

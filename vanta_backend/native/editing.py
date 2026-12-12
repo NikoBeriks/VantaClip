@@ -327,6 +327,8 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
     plan["mix"] = mix
 
     # Banners & stickers from Studio -> unified layers (only if Studio explicitly sent them)
+    studio_banners_meta: list[dict] = []
+    studio_stickers_meta: list[dict] = []
     if "banners" in studio_tl or "stickers" in studio_tl:
         total_dur = duration(plan["segments"])
         handles = profile()
@@ -338,8 +340,9 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
             if not preset_id or preset_id not in BANNER_PRESETS:
                 continue
             plat = BANNER_PRESETS[preset_id]["platform"]
-            if not handles.get(HANDLES.get(plat, ""), "").strip():
-                warnings.append(f"Баннер {preset_id} пропущен: не указан ник {plat} в профиле")
+            eff_nick = str(b.get("nick") or handles.get(HANDLES.get(plat, ""), "") or "").strip()
+            if not eff_nick:
+                warnings.append(f"Баннер {preset_id} пропущен: не указан ник {plat}")
                 continue
             s0 = max(0.0, float(b.get("start_sec", 0.0)))
             s1 = min(total_dur, s0 + max(0.25, float(b.get("duration_sec", total_dur))))
@@ -348,13 +351,31 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
             anim = str(b.get("animation", "fade_in"))
             if anim not in ANIMATIONS:
                 anim = "fade_in"
-            new_layers.append(dict(
-                kind="banner", preset=preset_id, animation=anim,
-                start=round(s0, 4), end=round(s1, 4),
-                x=max(0.0, min(1.0, float(b.get("x", 0.5)))),
-                y=max(0.0, min(1.0, float(b.get("y", 0.2)))),
-                scale=max(0.65, min(1.5, float(b.get("scale", 1.0)))),
-            ))
+            if b.get("visible", True) is not False and handles.get(HANDLES.get(plat, ""), "").strip():
+                new_layers.append(dict(
+                    kind="banner", preset=preset_id, animation=anim,
+                    start=round(s0, 4), end=round(s1, 4),
+                    x=max(0.0, min(1.0, float(b.get("x", 0.5)))),
+                    y=max(0.0, min(1.0, float(b.get("y", 0.2)))),
+                    scale=max(0.65, min(1.5, float(b.get("scale", 1.0)))),
+                ))
+            studio_banners_meta.append({
+                "id": str(b.get("id") or f"bnr_{len(studio_banners_meta)}"),
+                "platform": plat,
+                "preset": preset_id,
+                "nick": eff_nick,
+                "custom_text": str(b.get("custom_text") or ""),
+                "x": max(0.0, min(1.0, float(b.get("x", 0.5)))),
+                "y": max(0.0, min(1.0, float(b.get("y", 0.2)))),
+                "scale": max(0.5, min(1.8, float(b.get("scale", 1.0)))),
+                "opacity": max(0.1, min(1.0, float(b.get("opacity", 0.98)))),
+                "timing_mode": str(b.get("timing_mode") or "full"),
+                "start_sec": round(s0, 4),
+                "duration_sec": round(float(b.get("duration_sec", total_dur)), 4),
+                "animation": anim,
+                "visible": b.get("visible", True) is not False,
+                "z_index": int(b.get("z_index", 20)),
+            })
         for st in studio_tl.get("stickers") or []:
             sid = str(st.get("sticker_id") or "")
             if sid not in STICKER_BY_ID and sid not in saved_st:
@@ -366,13 +387,30 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
             eff = str(st.get("effect", "fade"))
             if eff not in valid_effects:
                 eff = "fade"
-            new_layers.append(dict(
-                kind="sticker", preset=sid, animation=eff,
-                start=round(s0, 4), end=round(s1, 4),
-                x=max(0.0, min(1.0, float(st.get("x", 0.5)))),
-                y=max(0.0, min(1.0, float(st.get("y", 0.2)))),
-                scale=max(0.65, min(1.5, float(st.get("scale", 1.0)))),
-            ))
+            if st.get("visible", True) is not False:
+                new_layers.append(dict(
+                    kind="sticker", preset=sid, animation=eff,
+                    start=round(s0, 4), end=round(s1, 4),
+                    x=max(0.0, min(1.0, float(st.get("x", 0.5)))),
+                    y=max(0.0, min(1.0, float(st.get("y", 0.2)))),
+                    scale=max(0.65, min(1.5, float(st.get("scale", 1.0)))),
+                ))
+            studio_stickers_meta.append({
+                "id": str(st.get("id") or f"stk_{len(studio_stickers_meta)}"),
+                "sticker_id": sid,
+                "name": str(st.get("name") or sid),
+                "asset_path": st.get("asset_path"),
+                "effect": eff,
+                "x": max(0.0, min(1.0, float(st.get("x", 0.5)))),
+                "y": max(0.0, min(1.0, float(st.get("y", 0.2)))),
+                "scale": max(0.4, min(1.8, float(st.get("scale", 0.85)))),
+                "opacity": max(0.1, min(1.0, float(st.get("opacity", 0.96)))),
+                "delay": round(s0, 4),
+                "duration": round(float(st.get("duration", total_dur)), 4),
+                "loop": bool(st.get("loop", True)),
+                "z_index": int(st.get("z_index", 25)),
+                "visible": st.get("visible", True) is not False,
+            })
         if new_layers and plan.get("rotate_banners") and any(l["kind"] == "banner" for l in new_layers):
             plan["rotate_banners"] = False
         plan["layers"] = new_layers
@@ -383,7 +421,11 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
         plan = Plan.model_validate(plan).model_dump()
 
     tl = dict(native_plan=plan, native_version=cur_ver + 1, **project_to_studio(plan))
-    for passthrough in ("template", "safe_zone_platform"):
+    if "banners" in studio_tl:
+        tl["banners"] = studio_banners_meta
+    if "stickers" in studio_tl:
+        tl["stickers"] = studio_stickers_meta
+    for passthrough in ("template", "safe_zone_platform", "overlays", "custom_subtitles", "cut_ranges", "remove_silence"):
         if passthrough in studio_tl:
             tl[passthrough] = studio_tl[passthrough]
         elif passthrough in prev_tl:

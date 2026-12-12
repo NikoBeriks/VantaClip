@@ -18,6 +18,8 @@ async function req<T>(url: string, opts?: RequestInit): Promise<T> {
 
 export const api = {
   library: () => req<any>('/api/native/library'),
+  legacyScan: () => req<any>('/api/native/library/legacy'),
+  legacyImport: () => req<any>('/api/native/library/legacy/import', { method: 'POST' }),
   lifecycle: (op:'plan'|'apply', ids:string[], action:string, token?:string) =>
     req<any>('/api/native/library/' + op, {method:'POST', body:JSON.stringify({ids,action,token})}),
   changeProject: (id:string, op:'rename'|'restore', title?:string) =>
@@ -161,6 +163,8 @@ export const api = {
 }
 
 export const clipUrl = (id: string) => '/api/native/media/' + encodeURIComponent(id)
+
+export const projectSourceUrl = (id: string) => '/api/native/project/' + encodeURIComponent(id) + '/source'
 
 export function mediaUrl(path?: string | null): string {
   if (!path) return ''

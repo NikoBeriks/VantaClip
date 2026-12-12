@@ -1089,3 +1089,48 @@ def test_hardening_pyav_python314_audio_decode_compat(tmp_path: Path):
     assert isinstance(arr2, np.ndarray) and arr2.dtype == np.float32
     assert len(arr2) > 20000
 
+
+# ---------------------------------------------------------------------------
+# Hardening #8: Worker graceful shutdown must be bounded (Windows wait_closed hang)
+# ---------------------------------------------------------------------------
+
+def test_hardening_worker_bounded_graceful_shutdown_and_descriptor_cleanup(tmp_path: Path, monkeypatch):
+    import types
+    import uvicorn
+    import vanta
+
+    captured = {}
+    events = []
+
+    class FakeServer:
+        def __init__(self, config):
+            captured["config"] = config
+
+        def run(self, sockets=None):
+            events.append("run")
+            # Simulate descriptor created during lifespan startup
+            fake_desc.write_bytes(b"active")
+
+    class FakeExecutor:
+        def shutdown(self, wait=True):
+            events.append(("executor_shutdown", fake_desc.exists()))
+
+    fake_desc = tmp_path / "runtime.dpapi"
+    monkeypatch.setattr(vanta, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(vanta, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(vanta.bridge, "DESCRIPTOR", fake_desc)
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+
+    from vanta_backend.api import server as api_mod
+    monkeypatch.setattr(api_mod, "_EXECUTOR", FakeExecutor())
+
+    args = types.SimpleNamespace(port=0, headless=False)
+    vanta.worker(args)
+
+    cfg = captured["config"]
+    assert cfg.timeout_graceful_shutdown is not None, "timeout_graceful_shutdown must be bounded to avoid Windows wait_closed() hang"
+    assert 1 <= cfg.timeout_graceful_shutdown <= 10
+    assert not fake_desc.exists(), "runtime.dpapi must be removed on worker exit"
+    assert ("executor_shutdown", False) in events, "runtime.dpapi should be unlinked before waiting for executor shutdown"
+
+

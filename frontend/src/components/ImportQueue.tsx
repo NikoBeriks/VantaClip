@@ -28,7 +28,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   const [aspect,setAspect] = useState<'9:16'|'16:9'|'1:1'>('9:16')
   const [max,setMax] = useState(3)
   const [options,setOptions] = useState({auto_render:true,enable_captions:true,enable_sfx:true,
-    enable_dynamic_framing:true,enable_brand:false,consent_cloud_text:false,consent_cloud_media:false})
+    enable_dynamic_framing:true,enable_brand:true,consent_cloud_text:false,consent_cloud_media:false})
   const [jobs,setJobs] = useState<JobItem[]>([])
   const [more,setMore] = useState(false)
   const [error,setError] = useState('')
@@ -108,7 +108,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
             <label>До <select value={max} onChange={e=>setMax(Number(e.target.value))}>
               {[1,2,3,4,5,6,7,8].map(n=><option key={n}>{n}</option>)}</select> клипов</label>
             {toggle('enable_captions','Субтитры')}{toggle('enable_sfx','Звуковые акценты')}
-            {toggle('enable_dynamic_framing','Динамическое кадрирование')}{toggle('enable_brand','Оформление профиля')}
+            {toggle('enable_dynamic_framing','Динамическое кадрирование')}{toggle('enable_brand','Автоматически добавлять Twitch-баннер')}
             {toggle('consent_cloud_text','Разрешаю передачу текста выбранной модели Free Only')}
             {options.consent_cloud_text && toggle('consent_cloud_media','Разрешаю передать также кадры')}
           </>}
@@ -145,6 +145,14 @@ export function ImportQueue({onSelectProject,watch}:Props) {
             <button onClick={()=>control(api.pauseJob,j.id)}>Пауза</button>}
           {['paused','interrupted','failed'].includes(j.status) &&
             <button onClick={()=>control(api.resumeJob,j.id)}>Возобновить</button>}
+          {j.status==='failed' && j.kind==='clipmaster_auto' && /twitch\.tv\/videos\//i.test(j.source) && (j.metrics?.mode !== 'full') &&
+            <button className="primary" onClick={()=>{
+              setError('')
+              api.clipmasterAuto({
+                source_url: j.source, mode: 'full', aspect, max_clips: max,
+                ...options, consent_cloud_media: options.consent_cloud_media && options.consent_cloud_text
+              }).then(refresh).catch(e=>setError(e.message))
+            }}>Скачать полностью (Full Download)</button>}
           {active(j) && <button onClick={()=>control(api.cancelJob,j.id)}>Отменить</button>}
           {j.project_id && j.status==='completed' && <>
             <button onClick={()=>onSelectProject(j.project_id!)}>Моменты</button>

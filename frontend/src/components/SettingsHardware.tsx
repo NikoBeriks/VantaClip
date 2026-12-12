@@ -136,6 +136,7 @@ export function SettingsHardware() {
           </label>
           <label><input type="checkbox" checked={Boolean(settings.use_cuda)} onChange={(e) => setSettings({ ...settings, use_cuda: e.target.checked })} /> CUDA ускорение (последовательная выгрузка VRAM)</label>
           <label><input type="checkbox" checked={Boolean(settings.use_nvenc)} onChange={(e) => setSettings({ ...settings, use_nvenc: e.target.checked })} /> Аппаратный рендер NVENC (H.264)</label>
+          <label><input type="checkbox" checked={settings.auto_twitch_banner !== false} onChange={(e) => setSettings({ ...settings, auto_twitch_banner: e.target.checked })} /> Автоматически добавлять Twitch-баннер в новые нарезки</label>
         </div>
       </div>
 

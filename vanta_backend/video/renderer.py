@@ -450,7 +450,10 @@ def render_clip(
     # original directly for visual analysis and final encoding. This avoids an
     # intermediate H.264 + AAC generation and a second decode.
     from ..core.resources import guard
-    guard(cancel_event)
+    try:
+        guard(cancel_event, min_ram_gb=0.75)
+    except TypeError:
+        guard(cancel_event)
     direct = bool(source_segments and len(source_segments)==1 and not remove_silence and not cut_ranges)
     offset = source_segments[0]["start"] if direct else 0.
     if source_segments and not direct:

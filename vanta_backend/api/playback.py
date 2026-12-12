@@ -121,6 +121,27 @@ def playback(request: Request, cid: str, kind: Literal["video", "thumbnail"]):
     return MediaResponse(export_file(request.app.state.gateway.service.store, cid, kind == "thumbnail"), [EXPORTS_DIR])
 
 
+@router.api_route("/api/native/project/{pid}/source", methods=["GET", "HEAD"])
+def project_source_playback(request: Request, pid: str):
+    proj = request.app.state.gateway.service.store.get_project(pid)
+    raw = proj and proj.get("video_path")
+    if not raw:
+        raise HTTPException(404, "Исходное видео проекта удалено или недоступно")
+    path = Path(raw)
+    try:
+        media.project_dir(pid)
+        if path.suffix.lower() not in TYPES:
+            raise HTTPException(415, "Неподдерживаемый формат")
+        if path.parent.name == pid and path.parent.parent.name.lower() == "projects":
+            path = PROJECTS_DIR / pid / path.name
+        media.inside(path, PROJECTS_DIR)
+        if path.is_file() and path.stat().st_size:
+            return MediaResponse(path, [PROJECTS_DIR])
+    except (Fault, OSError):
+        pass
+    raise HTTPException(404, "Исходное видео проекта удалено или находится вне библиотеки")
+
+
 @router.get("/api/native/media/{cid}/info/detail")
 def details(request: Request, cid: str):
     path = export_file(request.app.state.gateway.service.store, cid)

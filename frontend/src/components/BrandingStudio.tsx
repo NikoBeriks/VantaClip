@@ -350,8 +350,8 @@ export function BrandingStudio() {
           <OverlayCanvas
             aspect={profile.export_format}
             overlays={previewOverlays}
-            selectedId={selectedId}
-            onSelect={setSelectedId}
+            selectedItem={selectedId ? { kind: 'overlay', id: selectedId } : null}
+            onSelectItem={(item) => setSelectedId(item?.kind === 'overlay' ? item.id : null)}
             onChangeLayer={(id, patch) =>
               setPreviewOverlays((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)))
             }

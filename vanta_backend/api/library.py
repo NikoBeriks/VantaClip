@@ -42,6 +42,22 @@ def catalog(request: Request):
     return dict(projects=rows, bytes=sum(row["size"] for row in rows))
 
 
+@router.get("/legacy")
+def legacy_scan(request: Request):
+    return library.scan_legacy_external(request.app.state.gateway.service.store)
+
+
+@router.post("/legacy/import")
+def legacy_import(request: Request):
+    gateway = request.app.state.gateway
+    if not gateway.maintenance or gateway.api._EXECUTOR.busy():
+        raise HTTPException(409, "Дождитесь завершения активной задачи")
+    try:
+        return library.import_legacy_external(gateway.service.store)
+    except (OSError, RuntimeError, Fault) as exc:
+        raise HTTPException(409, f"Ошибка безопасного импорта: {exc}") from None
+
+
 @router.post("/plan")
 def preview(request: Request, body: Operation):
     try:
