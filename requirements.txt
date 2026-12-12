@@ -3,6 +3,7 @@ mcp==2.3.0
 python-multipart>=0.0.20
 uvicorn>=0.40.0
 faster-whisper>=1.2.1
+av>=14
 yt-dlp>=2026.10.21
 opencv-python>=4.12.0
 numpy>=2.2.0

@@ -83,7 +83,7 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
   const runClipMasterOnProject = async () => {
     if (!projectId) return
     setBusy(true)
-    setBatchMsg('Запуск ClipMaster 1.3 (анализ всего стрима → монтаж → Visual QC)...')
+    setBatchMsg('Запуск ClipMaster 1.4 (анализ всего стрима → монтаж → Visual QC)...')
     try {
       const r = await api.clipmasterAuto({
         project_id: projectId,
@@ -152,9 +152,9 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
             className="primary"
             disabled={!projectId || busy}
             onClick={runClipMasterOnProject}
-            title="Запустить ClipMaster 1.3 для автоматического отбора, монтажа и Visual QC"
+            title="Запустить ClipMaster 1.4 для автоматического отбора, монтажа и Visual QC"
           >
-            ✦ ClipMaster 1.3
+            ✦ ClipMaster 1.4
           </button>
           <label className="row" style={{ gap: 5, fontSize: 12, color: 'var(--muted)' }} title="Разрешить отправку транскрипта и кадров в Gemini/OpenRouter (Free Only)">
             <input type="checkbox" checked={cmConsentCloud} onChange={(e) => setCmConsentCloud(e.target.checked)} />

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, mediaUrl } from '../api'
+import { api, mediaUrl, clipUrl } from '../api'
 import { ClipItem, MomentItem, OverlayLayer, StreamerProfile, UserTemplate } from '../types'
 import { OverlayCanvas, clampToSafeZone, isLayerOutsideSafeZone } from './OverlayCanvas'
 import { BannerItem, StickerItem, VisualStudioLibrary } from './VisualStudioLibrary'
@@ -161,7 +161,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
     setRemoveSilence(Boolean(tl.remove_silence))
     setAddSubtitles(tl.add_subtitles !== false)
     setAddZoom(Boolean(tl.add_zoom))
-    setPreviewPath(c.export_path || fallbackVideo || null)
+    setPreviewPath(c.export_path ? clipUrl(c.id)+'/video' : fallbackVideo ? mediaUrl(fallbackVideo) : null)
   }
 
   const loadClips = async () => {
@@ -174,7 +174,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
     } else if (r.clips?.length && !activeClipId) {
       applyClipToEditor(r.clips[0], r.project?.video_path)
     } else if (r.project?.video_path && !previewPath) {
-      setPreviewPath(r.project.video_path)
+      setPreviewPath(mediaUrl(r.project.video_path))
     }
   }
 
@@ -412,7 +412,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
         volume_gain: state.volume_gain,
         cut_ranges: state.cut_ranges,
       })
-      setPreviewPath(res.clip.export_path)
+      setPreviewPath(clipUrl(res.clip.id)+'/video?rev='+Date.now())
       setQcInfo(res.qc)
       setStatusMsg(`Готово! Экспорт (${res.render.encoder}, слоёв: ${res.render.overlays_rendered}) -> ${res.clip.export_path}`)
       await loadClips()
@@ -492,7 +492,7 @@ export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Prop
           </div>
 
           <OverlayCanvas
-            videoUrl={previewPath ? mediaUrl(previewPath) : null}
+            videoUrl={previewPath}
             aspect={state.aspect}
             overlays={state.overlays}
             selectedId={selectedLayerId}

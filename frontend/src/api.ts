@@ -76,7 +76,7 @@ export const api = {
     start_sec?: number | null
     end_sec?: number | null
   }) => req<any>('/api/jobs/import', { method: 'POST', body: JSON.stringify(body) }),
-  jobs: () => req<any>('/api/jobs'),
+  jobs: () => req<any>('/api/jobs?compact=true'),
   resumeJob: (id: string) => req<any>(`/api/jobs/${id}/resume`, { method: 'POST' }),
   pauseJob: (id: string) => req<any>(`/api/jobs/${id}/pause`, { method: 'POST' }),
   cancelJob: (id: string) => req<any>(`/api/jobs/${id}/cancel`, { method: 'POST' }),
@@ -134,6 +134,7 @@ export const api = {
   clipmasterAuto: (body: {
     project_id?: string | null
     source_url?: string | null
+    mode?: "smart" | "full"
     aspect?: '9:16' | '16:9' | '1:1'
     max_clips?: number
     consent_cloud_text?: boolean

@@ -1,8 +1,10 @@
-﻿# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.3.0-rc.1
+# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.4.0-dev
+param([switch]$WithRustWorker)
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$DistRoot = Join-Path $Root "dist"
+$DistRoot = Join-Path $Root "dist\1.4.0-dev"
+if (Test-Path -LiteralPath $DistRoot) { throw "Use a fresh build workspace to preserve earlier artifacts." }
 $PortableDir = Join-Path $DistRoot "VANTA-Clips-Portable-win64"
 $ZipPath = Join-Path $DistRoot "VANTA-Clips-Portable-win64.zip"
 $SetupExePath = Join-Path $DistRoot "VANTA-Clips-Setup.exe"
@@ -20,7 +22,6 @@ $PyExe = if (Test-Path $VenvPy) { $VenvPy } else { "python" }
 if ($LASTEXITCODE -ne 0) { throw "Icon generation failed" }
 
 Write-Host "[2/5] Preparing Portable directory..." -ForegroundColor Cyan
-if (Test-Path $PortableDir) { Remove-Item -Recurse -Force $PortableDir }
 New-Item -ItemType Directory -Force -Path $PortableDir | Out-Null
 
 Copy-Item -Path (Join-Path $Root "vanta.py") -Destination $PortableDir
@@ -34,12 +35,18 @@ $FeDist = Join-Path $PortableDir "frontend\dist"
 New-Item -ItemType Directory -Force -Path $FeDist | Out-Null
 Copy-Item -Recurse -Path (Join-Path $Root "frontend\dist\*") -Destination $FeDist
 
+if ($WithRustWorker) {
+    $HybridBin = Join-Path $PortableDir "bin"
+    New-Item -ItemType Directory -Path $HybridBin | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Root "hybrid\target\release\vanta-stream-worker.exe") -Destination $HybridBin
+}
+
 # Portable marker so Portable build keeps vanta_data next to VANTA-Clips.exe
 Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding ASCII
 
 Write-Host "[3/5] Compiling native Windows GUI launcher VANTA-Clips.exe..." -ForegroundColor Cyan
 $ExePath = Join-Path $PortableDir "VANTA-Clips.exe"
-& $Csc /nologo /target:winexe /optimize+ "/win32icon:$IconPath" "/out:$ExePath" `
+& $Csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$IconPath" "/out:$ExePath" `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll `
     (Join-Path $Root "scripts\VantaLauncher.cs")
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile VANTA-Clips.exe" }
@@ -52,7 +59,7 @@ Set-Content -Path "$ZipPath.sha256" -Value "$ZipHash  VANTA-Clips-Portable-win64
 
 Write-Host "[5/5] Compiling native Windows GUI Installer VANTA-Clips-Setup.exe..." -ForegroundColor Cyan
 if (Test-Path $SetupExePath) { Remove-Item -Force $SetupExePath }
-& $Csc /nologo /target:winexe /optimize+ "/win32icon:$IconPath" "/out:$SetupExePath" `
+& $Csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$IconPath" "/out:$SetupExePath" `
     "/resource:$ZipPath,vanta_payload.zip" `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:Microsoft.CSharp.dll `
     (Join-Path $Root "scripts\VantaSetup.cs")

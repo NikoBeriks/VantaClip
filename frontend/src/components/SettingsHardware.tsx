@@ -16,7 +16,7 @@ export function SettingsHardware() {
   const [diag, setDiag] = useState<any>(null)
   const [storage, setStorage] = useState<any>(null)
   const [quota, setQuota] = useState<any>(null)
-  const [cleanupMsg, setCleanupMsg] = useState('')
+  const [motion,setMotion] = useState(localStorage.getItem('motion') || 'system')
 
   const loadDiagnostics = () => {
     api.diagnostics().then(setDiag).catch(() => {})
@@ -103,7 +103,25 @@ export function SettingsHardware() {
         )}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
           <label>
-            Модель Whisper (русская речь):
+            Нагрузка
+            <select value={settings.performance_mode || 'balanced'} onChange={e=>setSettings({...settings,performance_mode:e.target.value})}>
+              <option value="max">Максимальная производительность</option><option value="balanced">Сбалансированный</option>
+              <option value="background">Фоновая обработка</option><option value="eco">Экономия ресурсов</option>
+            </select>
+          </label>
+          <label>Кэш сегментов, МиБ
+            <input type="number" min={128} max={4096} value={settings.stream_cache_mb ?? 768}
+              onChange={e=>setSettings({...settings,stream_cache_mb:Number(e.target.value)})}/>
+          </label>
+          <label><input type="checkbox" checked={!!settings.gpu_decode} onChange={e=>setSettings({...settings,gpu_decode:e.target.checked})}/> NVDEC и CUDA для анализа кадров (эксперимент)</label>
+          <label><input type="checkbox" checked={settings.whisper_cpu_fallback!==false} onChange={e=>setSettings({...settings,whisper_cpu_fallback:e.target.checked})}/> Разрешить Whisper перейти на CPU</label>
+          <label>Анимации
+            <select value={motion} onChange={e=>{setMotion(e.target.value);document.documentElement.dataset.motion=e.target.value;localStorage.setItem('motion',e.target.value)}}>
+              <option value="system">Как в Windows</option><option value="less">Уменьшить</option><option value="off">Отключить</option>
+            </select>
+          </label>
+          <label>
+            Модель Whisper (русская речь)
             <select style={{ width: '100%', marginTop: 4 }} value={settings.whisper_model || 'medium'} onChange={(e) => setSettings({ ...settings, whisper_model: e.target.value })}>
               <option value="medium">medium (оптимально для 6 GB VRAM)</option>
               <option value="large-v3-turbo">large-v3-turbo (максимальное качество)</option>
@@ -229,13 +247,12 @@ export function SettingsHardware() {
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
             <input
               type="checkbox"
-              checked={settings.free_only !== false}
-              onChange={(e) => setSettings({ ...settings, free_only: e.target.checked })}
+              checked disabled
             />
             Режим Free Only (только локальные модели + опциональный Gemini Free API, без платных трат)
           </label>
 
-          <button className="primary" onClick={saveAll}>Сохранить настройки</button>
+          <button className="primary" onClick={()=>saveAll().catch(e=>setMsg(e.message))}>Сохранить настройки</button>
           {msg && <span style={{ color: 'var(--ok)' }}>{msg}</span>}
         </div>
       </div>
@@ -264,7 +281,6 @@ export function SettingsHardware() {
         <div className="row">
           <span>Для очистки откройте «Проекты» и выберите «Действия».</span>
           <button className="secondary" onClick={loadDiagnostics}>Повторить диагностику</button>
-          {cleanupMsg && <span style={{ color: 'var(--ok)', fontSize: 12 }}>{cleanupMsg}</span>}
         </div>
       </div>
     </div>

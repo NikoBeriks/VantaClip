@@ -1,287 +1,158 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
-import { JobItem, ProjectItem } from '../types'
+import { JobItem } from '../types'
 
 interface Props {
-  onSelectProject: (projectId: string) => void
+  onSelectProject: (id:string)=>void
+  watch: (id:string)=>void
 }
 
-export function ImportQueue({ onSelectProject }: Props) {
-  const [quickUrl, setQuickUrl] = useState('')
-  const [showAdvanced, setShowAdvanced] = useState(false)
-  const [batchText, setBatchText] = useState('')
-  const [gameHint, setGameHint] = useState('auto')
-  const [autoRender, setAutoRender] = useState(true)
-  const [useClipMaster, setUseClipMaster] = useState(true)
-  const [cmAspect, setCmAspect] = useState<'9:16' | '16:9' | '1:1'>('9:16')
-  const [cmMaxClips, setCmMaxClips] = useState(3)
-  const [cmConsentCloud, setCmConsentCloud] = useState(false)
-  const [cmCaptions, setCmCaptions] = useState(true)
-  const [cmSfx, setCmSfx] = useState(true)
-  const [cmBrand, setCmBrand] = useState(false)
-  const [cmDynamic, setCmDynamic] = useState(true)
-  const [jobs, setJobs] = useState<JobItem[]>([])
-  const [projects, setProjects] = useState<ProjectItem[]>([])
-  const [busy, setBusy] = useState(false)
-  const [err, setErr] = useState('')
+const stages:Record<string,string> = {
+  init:'В очереди', starting:'Запуск', connecting:'Подключение к Twitch', waiting:'Ожидание ресурсов',
+  ingesting:'Получение видео', downloading:'Загрузка', segments:'Получение сегментов', audio:'Подготовка аудио',
+  transcribing:'Распознавание речи', discovering:'Поиск кандидатов', analyzing:'Анализ', ranking:'Анализ ClipMaster',
+  editing:'Монтаж', rendering:'Рендеринг', qc:'Проверка качества', done:'Готово'
+}
+const status:Record<string,string> = {
+  queued:'В очереди', running:'Обработка', interrupted:'Прервано', paused:'На паузе',
+  failed:'Ошибка', cancelled:'Отменено', completed:'Завершено',
+}
+const seconds = (n:number) => Math.floor(n/60)+' мин '+Math.floor(n%60)+' с'
 
+export function ImportQueue({onSelectProject,watch}:Props) {
+  const [source,setSource] = useState('')
+  const [batch,setBatch] = useState('')
+  const [smart,setSmart] = useState(true)
+  const [classic,setClassic] = useState(false)
+  const [game,setGame] = useState('auto')
+  const [aspect,setAspect] = useState<'9:16'|'16:9'|'1:1'>('9:16')
+  const [max,setMax] = useState(3)
+  const [options,setOptions] = useState({auto_render:true,enable_captions:true,enable_sfx:true,
+    enable_dynamic_framing:true,enable_brand:false,consent_cloud_text:false,consent_cloud_media:false})
+  const [jobs,setJobs] = useState<JobItem[]>([])
+  const [more,setMore] = useState(false)
+  const [error,setError] = useState('')
+  const [busy,setBusy] = useState(false)
+  const inputs = [source,...batch.split('\n')].map(x=>x.trim()).filter(Boolean)
   const refresh = async () => {
-    try {
-      const [jr, pr] = await Promise.all([api.jobs(), api.projects()])
-      setJobs(jr.jobs || [])
-      setProjects(pr.projects || [])
-    } catch {
-      // ignore transient poll errors
-    }
+    try { setJobs((await api.jobs()).jobs) } catch(e:any) { setError(e.message) }
   }
-
-  useEffect(() => {
-    refresh()
-    const id = setInterval(refresh, 2500)
-    return () => clearInterval(id)
-  }, [])
-
-  const submitSources = async (sources: string[]) => {
-    const clean = sources.map((s) => s.trim()).filter(Boolean)
-    if (!clean.length) return
-    setBusy(true)
-    setErr('')
+  useEffect(()=>{
+    let closed = false
+    let timer:number
+    const poll = async () => {
+      if(!document.hidden) await refresh()
+      if(!closed) timer=window.setTimeout(poll,3000)
+    }
+    void poll()
+    return ()=>{closed=true; clearTimeout(timer)}
+  },[])
+  const submit = async () => {
+    if(!inputs.length || busy) return
+    setBusy(true);setError('')
+    let remaining = [...inputs]
     try {
-      if (useClipMaster) {
-        for (const src of clean) {
-          await api.clipmasterAuto({
-            source_url: src,
-            aspect: cmAspect,
-            max_clips: cmMaxClips,
-            consent_cloud_text: cmConsentCloud,
-            consent_cloud_media: cmConsentCloud,
-            enable_captions: cmCaptions,
-            enable_sfx: cmSfx,
-            enable_brand: cmBrand,
-            enable_dynamic_framing: cmDynamic,
-            auto_render: autoRender,
-          })
-        }
+      if(classic){
+        await api.importSources({sources:inputs,game_hint:game,auto_render:options.auto_render})
+        remaining=[]
       } else {
-        await api.importSources({
-          sources: clean,
-          game_hint: gameHint,
-          auto_render: autoRender,
-        })
+        for(const src of inputs){
+          await api.clipmasterAuto({source_url:src,mode:smart?'smart':'full',aspect,max_clips:max,...options,
+            consent_cloud_media:options.consent_cloud_media && options.consent_cloud_text})
+          remaining.shift()
+        }
       }
-      setQuickUrl('')
-      setBatchText('')
-      await refresh()
-    } catch (e: any) {
-      setErr(e?.message || 'Ошибка запуска обработки')
-    } finally {
-      setBusy(false)
-    }
+    } catch(e:any) { setError(e.message) }
+    finally { setSource(remaining.shift() || '');setBatch(remaining.join('\n'));setBusy(false);void refresh() }
   }
-
-  return (
-    <div>
-      <div className="hero-card">
-        <div className="row" style={{ justifyContent: 'space-between' }}>
-          <div>
-            <h1 className="hero-title">Автоматическая нарезка стрима в один клик</h1>
-            <p style={{ color: 'var(--muted)', margin: 0 }}>
-              Вставьте ссылку на запись Twitch — VANTA Clips скачает видео и чат, распознает русскую речь на GPU,
-              найдёт смешные и яркие моменты и соберёт готовые вертикальные клипы без водяных знаков.
-            </p>
-          </div>
-          <span className="badge ok">100% Авто-цикл</span>
-        </div>
-
-        <div className="hero-input-row">
-          <input
-            placeholder="https://www.twitch.tv/videos/2953980180"
-            value={quickUrl}
-            onChange={(e) => setQuickUrl(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && quickUrl.trim()) submitSources([quickUrl])
-            }}
-          />
-          <button
-            className="primary"
-            disabled={busy || !quickUrl.trim()}
-            onClick={() => submitSources([quickUrl])}
-          >
-            {busy ? 'Запуск...' : useClipMaster ? 'Запустить ClipMaster' : 'Обработать стрим'}
-          </button>
-        </div>
-
-        <div className="row" style={{ marginTop: 14, justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 12 }}>
-            <div className="row" style={{ gap: 6 }}>
-              <button
-                className={useClipMaster ? 'primary' : 'secondary'}
-                onClick={() => setUseClipMaster(true)}
-                title="Мультимодальный анализ всего стрима, профессиональный монтаж и Visual QC"
-              >
-                ✦ ClipMaster 1.3
-              </button>
-              <button
-                className={!useClipMaster ? 'primary' : 'secondary'}
-                onClick={() => setUseClipMaster(false)}
-                title="Классический пайплайн VANTA 1.2"
-              >
-                Классический 1.2
-              </button>
-            </div>
-            {useClipMaster ? (
-              <>
-                <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
-                  Формат:&nbsp;
-                  <select value={cmAspect} onChange={(e) => setCmAspect(e.target.value as '9:16' | '16:9' | '1:1')}>
-                    <option value="9:16">9:16 Shorts/TikTok</option>
-                    <option value="16:9">16:9 YouTube</option>
-                    <option value="1:1">1:1 Квадрат</option>
-                  </select>
-                </label>
-                <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
-                  Клипов:&nbsp;
-                  <select value={cmMaxClips} onChange={(e) => setCmMaxClips(Number(e.target.value))}>
-                    {[1, 2, 3, 4, 5, 6].map((n) => (
-                      <option key={n} value={n}>{n}</option>
-                    ))}
-                  </select>
-                </label>
-              </>
-            ) : (
-              <label style={{ color: 'var(--platinum-2)', fontSize: 13 }}>
-                Игра:&nbsp;
-                <select value={gameHint} onChange={(e) => setGameHint(e.target.value)}>
-                  <option value="auto">Автоопределение</option>
-                  <option value="minecraft">Minecraft</option>
-                  <option value="cs2">CS2 / Counter-Strike</option>
-                </select>
-              </label>
-            )}
-            <label className="row" style={{ gap: 6, color: 'var(--platinum-2)', fontSize: 13 }}>
-              <input type="checkbox" checked={autoRender} onChange={(e) => setAutoRender(e.target.checked)} />
-              Автомонтаж + Visual QC
-            </label>
-          </div>
-          <button className="secondary" onClick={() => setShowAdvanced((v) => !v)}>
-            {showAdvanced ? 'Скрыть пакетный импорт' : 'Пакетный / локальный импорт'}
-          </button>
-        </div>
-
-        {useClipMaster && (
-          <div className="row" style={{ marginTop: 10, gap: 14, flexWrap: 'wrap', fontSize: 12, color: 'var(--muted)' }}>
-            <label className="row" style={{ gap: 5 }}>
-              <input type="checkbox" checked={cmCaptions} onChange={(e) => setCmCaptions(e.target.checked)} />
-              Субтитры ASR
-            </label>
-            <label className="row" style={{ gap: 5 }}>
-              <input type="checkbox" checked={cmSfx} onChange={(e) => setCmSfx(e.target.checked)} />
-              SFX акценты
-            </label>
-            <label className="row" style={{ gap: 5 }}>
-              <input type="checkbox" checked={cmDynamic} onChange={(e) => setCmDynamic(e.target.checked)} />
-              Динамическое кадрирование
-            </label>
-            <label className="row" style={{ gap: 5 }}>
-              <input type="checkbox" checked={cmBrand} onChange={(e) => setCmBrand(e.target.checked)} />
-              Брендинг профиля
-            </label>
-            <label className="row" style={{ gap: 5, color: 'var(--platinum-2)' }}>
-              <input type="checkbox" checked={cmConsentCloud} onChange={(e) => setCmConsentCloud(e.target.checked)} />
-              Согласие на передачу текста и кадров в Gemini/OpenRouter (Free Only)
-            </label>
-          </div>
-        )}
-
-        {showAdvanced && (
-          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
-            <textarea
-              rows={3}
-              placeholder="Несколько ссылок Twitch/YouTube/Kick или пути к локальным MP4 (по одной на строку)..."
-              value={batchText}
-              onChange={(e) => setBatchText(e.target.value)}
-            />
-            <div className="row" style={{ marginTop: 10 }}>
-              <button
-                className="primary"
-                disabled={busy || !batchText.trim()}
-                onClick={() => submitSources(batchText.split(/\r?\n/))}
-              >
-                Запустить пакет ({batchText.split(/\r?\n/).filter((s) => s.trim()).length})
-              </button>
-            </div>
-          </div>
-        )}
-        {err && <p style={{ color: 'var(--err)', marginBottom: 0 }}>{err}</p>}
+  const control = (fn:(id:string)=>Promise<any>, id:string) => {
+    setError('');fn(id).then(refresh).catch(e=>setError(e.message))
+  }
+  const toggle = (key:keyof typeof options, label:string) => <label>
+    <input type="checkbox" checked={options[key]} onChange={e=>setOptions({...options,[key]:e.target.checked})}/> {label}
+  </label>
+  const active = (j:JobItem)=>['running','queued','paused','interrupted'].includes(j.status)
+  const ordered = [...jobs.filter(active),...jobs.filter(j=>!active(j))]
+  return <section className="workspace">
+    <h1>Новая нарезка</h1>
+    <form className="ingest" onSubmit={e=>{e.preventDefault(); void submit()}}>
+      <div className="row source-row">
+        <input aria-label="Ссылка на запись или путь" placeholder="Ссылка на запись Twitch или путь к видео"
+          value={source} onChange={e=>setSource(e.target.value)}/>
+        <button type="button" className="secondary" onClick={()=>api.pickSource()
+          .then(r=>{if(r.path)setSource(r.path)}).catch(e=>setError(e.message))}>Выбрать файл</button>
       </div>
-
-      <div className="grid-2">
-        <div className="card">
-          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
-            <h3 style={{ margin: 0 }}>Очередь обработки ({jobs.length})</h3>
-            <button className="secondary" onClick={refresh}>Обновить</button>
+      <div className="row workflow">
+        {!classic && <>
+          <div className="format-options" aria-label="Формат">
+            {(['9:16','16:9','1:1'] as const).map(f=><button type="button" key={f} onClick={()=>setAspect(f)} aria-pressed={aspect===f}>
+              <i style={{aspectRatio:f.replace(':','/'),height:f==='16:9'?12:20}}/>{f}
+            </button>)}
           </div>
-          {jobs.length === 0 && <p style={{ color: 'var(--muted)' }}>Очередь пуста. Вставьте ссылку Twitch выше.</p>}
-          {jobs.slice(0, 8).map((j) => (
-            <div key={j.id} className="sub-card">
-              <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span className="mono" style={{ maxWidth: '65%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {j.source}
-                </span>
-                <span className={`badge ${j.status === 'completed' ? 'ok' : j.status === 'failed' || j.status === 'interrupted' ? 'err' : 'warn'}`}>
-                  {j.status} · {j.stage}
-                </span>
-              </div>
-              <div className="progress-bar">
-                <div className="progress-fill" style={{ width: `${Math.round((j.progress || 0) * 100)}%` }} />
-              </div>
-              <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--muted)', fontSize: 12 }}>{j.message || j.error}</span>
-                <div className="row">
-                  {(j.status === 'running' || j.status === 'queued') && (
-                    <button className="secondary" onClick={() => api.cancelJob(j.id).then(refresh)}>
-                      Отменить
-                    </button>
-                  )}
-                  {(j.status === 'interrupted' || j.status === 'failed') && (
-                    <button className="secondary" onClick={() => api.resumeJob(j.id).then(refresh)}>
-                      Возобновить
-                    </button>
-                  )}
-                  {j.project_id && (
-                    <button className="primary" onClick={() => onSelectProject(j.project_id!)}>
-                      Открыть клипы
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="card">
-          <h3 style={{ marginTop: 0 }}>Готовые проекты ({projects.length})</h3>
-          {projects.length === 0 && <p style={{ color: 'var(--muted)' }}>Обработанные стримы появятся здесь.</p>}
-          {projects.slice(0, 8).map((p) => (
-            <div key={p.id} className="sub-card">
-              <div className="row" style={{ justifyContent: 'space-between' }}>
-                <strong style={{ maxWidth: '68%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {p.title}
-                </strong>
-                <span className="badge">{Math.round((p.duration || 0) / 60)} мин</span>
-              </div>
-              <div className="row" style={{ justifyContent: 'space-between', marginTop: 8 }}>
-                <span style={{ color: 'var(--muted)', fontSize: 12 }}>
-                  Найдено моментов: {p.moments?.length || 0} · {p.game_hint?.toUpperCase() || 'AUTO'}
-                </span>
-                <button className="primary" onClick={() => onSelectProject(p.id)}>
-                  Смотреть моменты
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+          <select aria-label="Режим обработки Twitch" value={smart?'smart':'full'} onChange={e=>setSmart(e.target.value==='smart')}>
+            <option value="smart">Smart Streaming</option><option value="full">Full Download</option>
+          </select>
+        </>}
+        <button className="primary create" disabled={!inputs.length || busy}>
+          {busy?'Добавляем…':options.auto_render?'Создать нарезки':'Найти моменты'}{inputs.length>1?' ('+inputs.length+')':''}
+        </button>
       </div>
-    </div>
-  )
+      <p>{!classic && smart?'Для Twitch VOD скачиваем сегменты по частям. В исходном качестве получаем выбранные отрывки.':
+        'Полная запись сохранится для повторного монтажа.'} Локальные файлы остаются на месте.</p>
+      <details>
+        <summary>Расширенные настройки и пакетный импорт</summary>
+        <div className="row">
+          {toggle('auto_render','Монтаж и проверка качества')}
+          <label><input type="checkbox" checked={classic} onChange={e=>setClassic(e.target.checked)}/> Классическая обработка</label>
+          {classic?<label>Игра <input value={game} onChange={e=>setGame(e.target.value)}/></label>:<>
+            <label>До <select value={max} onChange={e=>setMax(Number(e.target.value))}>
+              {[1,2,3,4,5,6,7,8].map(n=><option key={n}>{n}</option>)}</select> клипов</label>
+            {toggle('enable_captions','Субтитры')}{toggle('enable_sfx','Звуковые акценты')}
+            {toggle('enable_dynamic_framing','Динамическое кадрирование')}{toggle('enable_brand','Оформление профиля')}
+            {toggle('consent_cloud_text','Разрешаю передачу текста выбранной модели Free Only')}
+            {options.consent_cloud_text && toggle('consent_cloud_media','Разрешаю передать также кадры')}
+          </>}
+        </div>
+        <textarea rows={3} value={batch} placeholder="Дополнительные ссылки или пути, по одному в строке"
+          onChange={e=>setBatch(e.target.value)}/>
+      </details>
+    </form>
+    {error && <p role="alert">{error}</p>}
+    <div className="row library-tools"><h2>Очередь</h2><button onClick={refresh}>Обновить</button></div>
+    {!jobs.length && <p>Здесь появятся этапы обработки и готовые нарезки.</p>}
+    {ordered.slice(0,more?ordered.length:Math.max(5,jobs.filter(active).length)).map(j=>{
+      const metrics = j.metrics, now = metrics?.current
+      const result = j.checkpoint?.clipmaster_result
+      return <article className="job" key={j.id}>
+        <div className="row"><strong title={j.source}>{j.source}</strong>
+          <span>{status[j.status]||j.status} · {stages[j.stage]||j.stage}</span>
+          <b>{Math.round(j.progress*100)}%</b>
+        </div>
+        <progress value={j.progress} max={1}/>
+        <div className="row">
+          <span>{j.message} {j.checkpoint?.notice}</span>
+          {j.error && <span role="alert">{j.error}</span>}
+          {result?.status==='no_candidates' && <span>Подходящих моментов не найдено</span>}
+          {result?.clips.some(c=>c.status==='needs_review') && <span>Есть клипы для ручной проверки</span>}
+        </div>
+        {metrics && <small>{seconds(metrics.elapsed)} · {metrics.mode}
+          {now && ' · CPU '+now.cpu_pct+'% · RAM '+now.rss_mb+' МиБ'}
+          {now?.gpu_pct!=null && ' · GPU '+now.gpu_pct+'% · VRAM '+now.vram_mb+' МиБ'}
+          {now?.network_mbps!=null && ' · Сеть ПК '+now.network_mbps+' Мбит/с'}
+        </small>}
+        <div className="row actions">
+          {j.kind==='clipmaster_auto' && ['running','queued'].includes(j.status) &&
+            <button onClick={()=>control(api.pauseJob,j.id)}>Пауза</button>}
+          {['paused','interrupted','failed'].includes(j.status) &&
+            <button onClick={()=>control(api.resumeJob,j.id)}>Возобновить</button>}
+          {active(j) && <button onClick={()=>control(api.cancelJob,j.id)}>Отменить</button>}
+          {j.project_id && j.status==='completed' && <>
+            <button onClick={()=>onSelectProject(j.project_id!)}>Моменты</button>
+            <button onClick={()=>watch(j.project_id!)}>Смотреть нарезки</button>
+          </>}
+        </div>
+      </article>
+    })}
+    {jobs.length>5 && <button onClick={()=>setMore(!more)}>{more?'Свернуть историю':'Вся история'}</button>}
+  </section>
 }

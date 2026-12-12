@@ -1,15 +1,15 @@
 import { Projects } from './components/Projects'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { api } from './api'
 import { ImportQueue } from './components/ImportQueue'
-import { AnalyzerMoments } from './components/AnalyzerMoments'
-import { MultiTrackStudio } from './components/MultiTrackStudio'
-import { AiAgentPanel } from './components/AiAgentPanel'
-import { MonitorTelegram } from './components/MonitorTelegram'
-import { SettingsHardware } from './components/SettingsHardware'
-import { BrandingStudio } from './components/BrandingStudio'
-import { TemplatesManager } from './components/TemplatesManager'
-import { ClipsLibrary } from './components/ClipsLibrary'
+const AnalyzerMoments = lazy(() => import('./components/AnalyzerMoments').then(m => ({ default: m.AnalyzerMoments })))
+const MultiTrackStudio = lazy(() => import('./components/MultiTrackStudio').then(m => ({ default: m.MultiTrackStudio })))
+const AiAgentPanel = lazy(() => import('./components/AiAgentPanel').then(m => ({ default: m.AiAgentPanel })))
+const MonitorTelegram = lazy(() => import('./components/MonitorTelegram').then(m => ({ default: m.MonitorTelegram })))
+const SettingsHardware = lazy(() => import('./components/SettingsHardware').then(m => ({ default: m.SettingsHardware })))
+const BrandingStudio = lazy(() => import('./components/BrandingStudio').then(m => ({ default: m.BrandingStudio })))
+const TemplatesManager = lazy(() => import('./components/TemplatesManager').then(m => ({ default: m.TemplatesManager })))
+const ClipsLibrary = lazy(() => import('./components/ClipsLibrary').then(m => ({ default: m.ClipsLibrary })))
 import { ClipItem, HardwareStatus, MomentItem } from './types'
 
 type Tab =
@@ -35,7 +35,8 @@ export function App() {
   const [hw, setHw] = useState<HardwareStatus | null>(null)
 
   useEffect(() => {
-    const loadHw = () => api.hardware().then(setHw).catch(() => {})
+    document.documentElement.dataset.motion = localStorage.getItem('motion') || 'system'
+    const loadHw = () => !document.hidden && api.hardware().then(setHw).catch(() => {})
     loadHw()
     const id = setInterval(loadHw, 10000)
     return () => clearInterval(id)
@@ -60,7 +61,7 @@ export function App() {
       <aside className="sidebar">
         <div className="brand-wrap">
           <div className="brand">VANTA CLIPS</div>
-          <div className="brand-sub">1.3.0-rc.1 Studio · Obsidian</div>
+          <div className="brand-sub">1.4.0-dev · Obsidian</div>
         </div>
 
         {nav.map(([id, icon, label]) => (
@@ -94,8 +95,9 @@ export function App() {
       </aside>
 
       <main className="main-area">
+        <Suspense fallback={<p role="status">Открываем раздел…</p>}>
         {tab === 'home' && (
-          <ImportQueue
+          <ImportQueue watch={watch}
             onSelectProject={(id) => {
               setProjectId(id)
               setTab('streams')
@@ -133,6 +135,7 @@ export function App() {
         {tab === 'templates' && <TemplatesManager />}
         {tab === 'autopilot' && <MonitorTelegram />}
         {tab === 'settings' && <SettingsHardware />}
+        </Suspense>
       </main>
     </div>
   )
