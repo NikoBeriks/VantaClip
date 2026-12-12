@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "VANTA Clips"
-APP_VERSION = "1.4.0-dev"
+APP_VERSION = "1.4.0-rc.1"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("VANTA_DATA_DIR", BASE_DIR / "vanta_data_dev_140")).resolve()

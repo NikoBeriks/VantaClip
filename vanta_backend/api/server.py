@@ -599,7 +599,13 @@ def hardware_status() -> dict[str, Any]:
 
 @app.get("/api/settings")
 def get_settings_ep() -> dict[str, Any]:
-    return {"settings": load_settings(), "secrets_configured": secrets.list_configured(), "providers": PROVIDER_DEFAULTS}
+    from ..ai.providers import unbilled_key_verified
+    return {
+        "settings": load_settings(),
+        "secrets_configured": secrets.list_configured(),
+        "providers": PROVIDER_DEFAULTS,
+        "gemini_unbilled_confirmed": unbilled_key_verified(secrets.get_secret("gemini_api_key"), secrets),
+    }
 
 
 @app.get("/api/presets")
@@ -668,9 +674,38 @@ def update_settings_ep(patch: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/api/secrets")
 def update_secrets_ep(req: SecretsRequest) -> dict[str, Any]:
+    from ..ai.providers import unbilled_key_verified
     for k, v in req.secrets.items():
+        if k == "gemini_unbilled_attestation_sha256":
+            continue
         secrets.set_secret(k, v)
-    return {"ok": True, "secrets_configured": secrets.list_configured()}
+    return {
+        "ok": True,
+        "secrets_configured": secrets.list_configured(),
+        "gemini_unbilled_confirmed": unbilled_key_verified(secrets.get_secret("gemini_api_key"), secrets),
+    }
+
+
+class GeminiUnbilledRequest(BaseModel):
+    confirmed: bool
+
+
+@app.post("/api/secrets/gemini-unbilled")
+def confirm_gemini_unbilled_ep(req: GeminiUnbilledRequest) -> dict[str, Any]:
+    import hashlib
+    from ..ai.providers import unbilled_key_verified
+    if req.confirmed:
+        key = secrets.get_secret("gemini_api_key")
+        if not key:
+            raise HTTPException(400, "Сначала сохраните Gemini API Key в защищённом хранилище DPAPI.")
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        secrets.set_secret("gemini_unbilled_attestation_sha256", digest)
+    else:
+        secrets.set_secret("gemini_unbilled_attestation_sha256", "")
+    return {
+        "ok": True,
+        "gemini_unbilled_confirmed": unbilled_key_verified(secrets.get_secret("gemini_api_key"), secrets),
+    }
 
 
 @app.post("/api/jobs/import")

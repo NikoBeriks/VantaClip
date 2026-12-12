@@ -11,6 +11,10 @@ export function ClipPlayer({ id }: { id: string }) {
   useEffect(() => {
     const video = ref.current!
     const controller = new AbortController()
+    frames.current = null
+    setReady(false)
+    setError('')
+    setNotice('')
     video.src = clipUrl(id) + '/video'
     video.load()
     api.mediaInfo(id, controller.signal).then(info => {

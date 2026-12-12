@@ -9,6 +9,7 @@ export function SettingsHardware() {
   const [providers, setProviders] = useState<Record<string, any>>({})
   const [models, setModels] = useState<string[]>([])
   const [configured, setConfigured] = useState<Record<string, boolean>>({})
+  const [geminiUnbilledConfirmed, setGeminiUnbilledConfirmed] = useState(false)
   const [secretsInput, setSecretsInput] = useState<Record<string, string>>({})
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null)
   const [msg, setMsg] = useState('')
@@ -34,6 +35,7 @@ export function SettingsHardware() {
     setSettings(s.settings || {})
     setProviders(s.providers || {})
     setConfigured(s.secrets_configured || {})
+    setGeminiUnbilledConfirmed(Boolean(s.gemini_unbilled_confirmed))
   }
 
   useEffect(() => {
@@ -60,6 +62,9 @@ export function SettingsHardware() {
     if (Object.keys(nonEmpty).length) {
       const r = await api.saveSecrets(nonEmpty)
       setConfigured(r.secrets_configured || {})
+      if (typeof r.gemini_unbilled_confirmed === 'boolean') {
+        setGeminiUnbilledConfirmed(r.gemini_unbilled_confirmed)
+      }
       setSecretsInput({})
     }
     setMsg('Настройки и ключи (Windows DPAPI) сохранены')
@@ -243,6 +248,46 @@ export function SettingsHardware() {
               />
             </label>
           ))}
+
+          <div className="sub-card" style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <strong>Подтверждение бесплатного проекта Gemini</strong>
+              {geminiUnbilledConfirmed ? (
+                <span className="badge ok">Подтверждено пользователем для текущего ключа</span>
+              ) : (
+                <span className="badge">Не подтверждено</span>
+              )}
+            </div>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, cursor: configured.gemini_api_key ? 'pointer' : 'not-allowed' }}>
+              <input
+                type="checkbox"
+                checked={geminiUnbilledConfirmed}
+                disabled={!configured.gemini_api_key}
+                onChange={async (e) => {
+                  const next = e.target.checked
+                  try {
+                    const r = await api.confirmGeminiUnbilled(next)
+                    setGeminiUnbilledConfirmed(Boolean(r.gemini_unbilled_confirmed))
+                    setMsg(r.gemini_unbilled_confirmed
+                      ? 'Подтверждение бесплатного проекта Gemini сохранено в DPAPI для текущего ключа.'
+                      : 'Подтверждение бесплатного проекта Gemini снято.')
+                  } catch (err: any) {
+                    setMsg(err?.message || 'Не удалось обновить подтверждение Gemini')
+                  }
+                }}
+              />
+              <span>
+                Я подтверждаю, что в моём проекте Google AI Studio / Google Cloud для сохранённого ключа отключена оплата (Free Tier).
+                VANTA Clips не проверяет статус биллинга Google автоматически — это явное подтверждение владельца ключа.
+                При смене ключа подтверждение сбрасывается автоматически.
+              </span>
+            </label>
+            {!configured.gemini_api_key && (
+              <span style={{ color: 'var(--muted)' }}>
+                Сначала введите и сохраните Gemini API Key выше, затем отметьте подтверждение.
+              </span>
+            )}
+          </div>
 
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
             <input

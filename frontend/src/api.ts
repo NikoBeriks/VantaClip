@@ -38,6 +38,8 @@ export const api = {
     req<any>('/api/settings', { method: 'POST', body: JSON.stringify(patch) }),
   saveSecrets: (secrets: Record<string, string>) =>
     req<any>('/api/secrets', { method: 'POST', body: JSON.stringify({ secrets }) }),
+  confirmGeminiUnbilled: (confirmed: boolean) =>
+    req<any>('/api/secrets/gemini-unbilled', { method: 'POST', body: JSON.stringify({ confirmed }) }),
   testProvider: (body: Record<string, unknown>) =>
     req<any>('/api/providers/test', { method: 'POST', body: JSON.stringify(body) }),
   listProviderModels: (body: Record<string, unknown>) =>

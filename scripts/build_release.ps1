@@ -1,9 +1,9 @@
-# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.4.0-dev
+# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.4.0-rc.1
 param([switch]$WithRustWorker)
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$DistRoot = Join-Path $Root "dist\1.4.0-dev"
+$DistRoot = Join-Path $Root "dist\1.4.0-rc.1"
 if (Test-Path -LiteralPath $DistRoot) { throw "Use a fresh build workspace to preserve earlier artifacts." }
 $PortableDir = Join-Path $DistRoot "VANTA-Clips-Portable-win64"
 $ZipPath = Join-Path $DistRoot "VANTA-Clips-Portable-win64.zip"

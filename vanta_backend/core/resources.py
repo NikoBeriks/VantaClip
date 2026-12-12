@@ -21,12 +21,13 @@ def limits():
     return MODES.get(getattr(_local, "mode", ""), MODES["balanced"])
 
 
-def guard(cancel=None, wait=None):
+def guard(cancel=None, wait=None, min_ram_gb=None):
+    threshold = limits()[3] if min_ram_gb is None else float(min_ram_gb)
     for attempt in range(31):
         check_cancelled(cancel)
         if shutil.disk_usage(DATA_DIR).free < 512 * 1024**2:
             raise RuntimeError("low_disk")
-        if psutil.virtual_memory().available >= limits()[3] * 1024**3:
+        if psutil.virtual_memory().available >= threshold * 1024**3:
             return
         if not wait or attempt == 30:
             raise RuntimeError("low_ram")

@@ -236,12 +236,20 @@ def _is_openrouter_model_verified_free(model_obj: dict[str, Any]) -> bool:
         return False
 
 
-def unbilled_key_verified(key):
-    # A model listing says nothing about account billing. Require an operator-verified,
-    # session-scoped fingerprint of a project key with billing disabled.
-    assertion = os.environ.get("VANTA_GEMINI_UNBILLED_KEY_SHA256","")
-    return bool(key and assertion.isascii() and hmac.compare_digest(
-        hashlib.sha256(key.encode()).hexdigest(), assertion.lower()))
+def unbilled_key_verified(key, secrets: SecretStore | None = None):
+    # A model listing says nothing about account billing. Require either a session-scoped
+    # env fingerprint or an explicit user attestation stored in DPAPI bound to this exact key.
+    if not key:
+        return False
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    assertion = os.environ.get("VANTA_GEMINI_UNBILLED_KEY_SHA256", "")
+    if assertion and assertion.isascii() and hmac.compare_digest(digest, assertion.lower()):
+        return True
+    if secrets is not None:
+        stored = secrets.get_secret("gemini_unbilled_attestation_sha256") or ""
+        if stored and stored.isascii() and hmac.compare_digest(digest, stored.lower()):
+            return True
+    return False
 
 
 class UnifiedLLMClient:
@@ -267,15 +275,15 @@ class UnifiedLLMClient:
     def is_available(self) -> tuple[bool, str]:
         prov = self.cfg.provider
         kind = PROVIDER_DEFAULTS.get(prov, {}).get("kind", "custom")
+        if self.cfg.mode == "local" and kind != "local":
+            return False, f"Провайдер '{prov}' отключён в локальном режиме ('local')."
         if prov not in ("ollama","lmstudio","gemini","openrouter") or (
                 self.cfg.base_url.rstrip("/") != PROVIDER_DEFAULTS[prov]["base_url"].rstrip("/")):
             return False, "Провайдер или адрес не разрешён в Free Only"
-        if prov == "gemini" and not unbilled_key_verified(self._get_api_key()):
+        if prov == "gemini" and not unbilled_key_verified(self._get_api_key(), self.secrets):
             return False, "Для ключа Gemini не подтверждено отключение оплаты"
         if prov == "openrouter" and not self.cfg.model.endswith(":free"):
             return False, "Выберите конкретную бесплатную модель"
-        if self.cfg.mode == "local" and kind != "local":
-            return False, f"Провайдер '{prov}' отключён в локальном режиме ('local')."
         if kind != "local":
             if kind == "cloud_paid":
                 return False, f"Провайдер '{prov}' заблокирован в режиме Free Only (нулевой бюджет платных API)."

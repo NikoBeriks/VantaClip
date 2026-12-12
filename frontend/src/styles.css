@@ -433,7 +433,7 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
   outline: none;
   border-color: var(--border-strong);
 }
-.btn {
+button:not(.nav-btn), .btn {
   background: var(--obsidian-3);
   border: 1px solid var(--border);
   color: var(--platinum);
@@ -442,21 +442,22 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
   cursor: pointer;
   font-weight: 600;
   font-size: 13px;
+  font-family: inherit;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
-.btn:hover:not(:disabled) {
+button:not(.nav-btn):hover:not(:disabled), .btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.09);
   border-color: var(--border-strong);
 }
-.btn.primary {
+button.primary, .btn.primary {
   background: linear-gradient(135deg, #f1f5fb 0%, #c8d2e2 100%);
   color: #07090d;
   border-color: transparent;
 }
-.btn.primary:hover:not(:disabled) {
+button.primary:hover:not(:disabled), .btn.primary:hover:not(:disabled) {
   filter: brightness(1.06);
 }
-.btn:disabled {
+button:disabled, .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }

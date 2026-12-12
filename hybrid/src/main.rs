@@ -38,7 +38,7 @@ fn fetch(client: &Client, url: &str, index: usize, left: &AtomicU64) -> Result<(
         let n = res.read(&mut buf).map_err(|_| "read")?;
         if n == 0 { break; }
         size += n as u64;
-        if size > 64 << 20 || left.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+        if size > 64 << 20 || left.try_update(Ordering::AcqRel, Ordering::Acquire,
                 |v| v.checked_sub(n as u64)).is_err() { return Err("budget"); }
         out.write_all(&buf[..n]).map_err(|_| "write")?;
     }

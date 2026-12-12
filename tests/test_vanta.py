@@ -350,9 +350,9 @@ def test_free_gemini_default_and_auto_upgrade():
     assert DEFAULT_SETTINGS["ai_model"] == "gemini-3.5-flash"
     assert PROVIDER_DEFAULTS["gemini"]["default_model"] == "gemini-3.5-flash"
 
-    # Deprecated 2.5-flash auto-upgrades to active free gemini-3.5-flash
-    upgraded = _build_llm_cfg({"ai_mode": "hybrid", "free_only": True, "ai_provider": "gemini", "ai_model": "gemini-2.5-flash"})
-    assert upgraded.model == "gemini-3.5-flash"
+    # 1.4.0 enforces no silent model switching: explicit gemini-2.5-flash is preserved
+    preserved = _build_llm_cfg({"ai_mode": "hybrid", "free_only": True, "ai_provider": "gemini", "ai_model": "gemini-2.5-flash"})
+    assert preserved.model == "gemini-2.5-flash"
 
     # Paid models are strictly blocked in Free Only mode
     for paid_model in ("gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-4-neon", "gemini-4-argon"):

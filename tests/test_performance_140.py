@@ -163,3 +163,35 @@ def test_resource_floor_and_cancel(monkeypatch):
     event.set()
     with pytest.raises(jobs.JobCancelledError):
         resources.guard(event)
+
+
+def test_gemini_unbilled_dpapi_attestation(tmp_path, monkeypatch):
+    from vanta_backend.core.secrets import SecretStore
+    from vanta_backend.ai.providers import LLMConfig, UnifiedLLMClient, unbilled_key_verified
+    monkeypatch.delenv("VANTA_GEMINI_UNBILLED_KEY_SHA256", raising=False)
+    store = SecretStore(path=tmp_path / "secrets.dpapi")
+    store.set_secret("gemini_api_key", "AIza_UNIT_TEST_A")
+    cfg = LLMConfig("hybrid", "gemini", "gemini-3.5-flash", "https://generativelanguage.googleapis.com/v1beta", free_only=True)
+    assert not unbilled_key_verified("AIza_UNIT_TEST_A", store)
+    assert UnifiedLLMClient(cfg, store).is_available()[0] is False
+    import hashlib
+    store.set_secret("gemini_unbilled_attestation_sha256", hashlib.sha256(b"AIza_UNIT_TEST_A").hexdigest())
+    assert unbilled_key_verified("AIza_UNIT_TEST_A", store) is True
+    assert UnifiedLLMClient(cfg, store).is_available()[0] is True
+    # Rotating the key must invalidate the previous attestation automatically
+    store.set_secret("gemini_api_key", "AIza_UNIT_TEST_B")
+    assert not unbilled_key_verified("AIza_UNIT_TEST_B", store)
+    assert UnifiedLLMClient(cfg, store).is_available()[0] is False
+
+
+def test_smart_boundary_joke_stitching():
+    g1 = [stream.Segment(Decimal(0), Decimal(120), 0, "https://x.ttvnw.net/0.ts")]
+    g2 = [stream.Segment(Decimal(120), Decimal(240), 0, "https://x.ttvnw.net/1.ts")]
+    segs = [
+        {"start": 109.0, "end": 115.0, "text": "Подожди, подожди! Что это такое?!"},
+        {"start": 115.5, "end": 119.5, "text": "Нет нет нет, стоп стоп!"},
+        {"start": 120.5, "end": 127.0, "text": "АХАХАХА это лучший момент за стрим!"},
+    ]
+    moments = []
+    stream._stitch_boundary_moments([g1, g2], segs, [{"start": 115.0, "end": 125.0, "laugh": 0.9, "hype": 0.8}], moments, 240.0)
+    assert len(moments) == 1 and moments[0]["start"] < 120.0 < moments[0]["end"]

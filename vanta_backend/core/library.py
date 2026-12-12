@@ -97,13 +97,17 @@ def references(db, pid):
     return paths
 
 
+def _has_table(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def scan(db, project, action=None):
     pid = project["id"]
     root = media.project_dir(pid)
     ensure(not db.execute("SELECT id FROM projects WHERE lower(id)=lower(?) AND id<>?",(pid,pid)).fetchone(),
            "Одинаковые имена каталогов Windows")
     ensure(pid.lower() != "native", "Конфликт имён каталога")
-    rendered = list(db.execute("SELECT id,preview FROM native_renders WHERE project_id=?", (pid,)))
+    rendered = list(db.execute("SELECT id,preview FROM native_renders WHERE project_id=?", (pid,))) if _has_table(db, "native_renders") else []
     roots = [root, EXPORTS_DIR / pid]
     for row in rendered:
         ensure(media.PROJECT_ID_RE.fullmatch(row["id"]), "Повреждён идентификатор рендера")
@@ -222,7 +226,10 @@ def apply(store, ids, action, token):
         ensure(token == manifest["token"], "Состав изменился. Повторите просмотр.")
         if action == "finish":
             from .resources import guard
-            guard()
+            try:
+                guard(min_ram_gb=0.5)
+            except TypeError:
+                guard()
             for pid in ids:
                 validate_outputs(store, db, pid, handles)
         op = uuid4().hex
@@ -245,10 +252,13 @@ def apply(store, ids, action, token):
                         if column:
                             db.execute(f"UPDATE projects SET {column}=NULL WHERE id=?", (pid,))
                 if action == "delete":
-                    db.execute("DELETE FROM native_keys WHERE job_id IN (SELECT id FROM jobs WHERE project_id=?)", (pid,))
-                    db.execute("DELETE FROM clipmaster_edits WHERE clip_id IN (SELECT id FROM clips WHERE project_id=?)", (pid,))
+                    if _has_table(db, "native_keys"):
+                        db.execute("DELETE FROM native_keys WHERE job_id IN (SELECT id FROM jobs WHERE project_id=?)", (pid,))
+                    if _has_table(db, "clipmaster_edits"):
+                        db.execute("DELETE FROM clipmaster_edits WHERE clip_id IN (SELECT id FROM clips WHERE project_id=?)", (pid,))
                     for table in ("native_renders", "jobs", "agent_messages", "clip_feedback"):
-                        db.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
+                        if _has_table(db, table):
+                            db.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
                     db.execute("DELETE FROM projects WHERE id=?", (pid,))
             db.execute("UPDATE file_operations SET phase='committed' WHERE id=?", (op,))
             db.commit()

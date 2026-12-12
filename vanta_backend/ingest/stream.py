@@ -258,7 +258,7 @@ class Stream:
                     if budget < 1:
                         raise StreamError("Недостаточно места для кэша")
                     self.report("segments",pct,label)
-                    if WORKER.is_file() and os.environ.get("VANTA_RUST_WORKER") == "1":
+                    if WORKER.is_file() and os.environ.get("VANTA_RUST_WORKER", "1") != "0":
                         download_rust(folder,urls,budget,self.cancel)
                     else:
                         download_python(self.client,folder,urls,budget,self.cancel)
@@ -299,6 +299,8 @@ class Stream:
     def analyze(self, pid):
         from ..ai.transcriber import SpeechSession, transcribe_audio_chunked
         from ..ai.analyzer import analyze_moments
+        from .downloader import download_twitch_chat
+        from .chat import analyze_chat_heatmap
         cfg = self.settings
         groups = list(windows(self.lists[0]))
         segments, moments, events = [], [], []
@@ -306,10 +308,44 @@ class Stream:
         lang = cfg.get("whisper_language","ru")
         began = time.monotonic()
         downloaded_duration = 0.
+        proj_dir = media.local(media.project_dir(pid))
+        chat_path = media.local(proj_dir / "chat.json")
+        chat_heatmap: list[dict] = []
+        chat_ready = threading.Event()
+
+        def _fetch_chat():
+            nonlocal chat_heatmap
+            try:
+                download_twitch_chat(self.source, chat_path, cancel_event=self.cancel)
+                if chat_path.is_file():
+                    chat_heatmap = analyze_chat_heatmap(chat_path, self.duration)
+            except Exception:
+                chat_heatmap = []
+            finally:
+                chat_ready.set()
+
+        chat_thread = threading.Thread(target=_fetch_chat, daemon=True)
+        chat_thread.start()
+
+        def _window_heatmap(offset_sec: float, end_sec: float) -> list[dict]:
+            if not chat_ready.is_set() or not chat_heatmap:
+                return []
+            sliced = []
+            for bucket in chat_heatmap:
+                bs = float(bucket.get("start", 0.0))
+                be = float(bucket.get("end", bs))
+                if be > offset_sec and bs < end_sec:
+                    b = dict(bucket)
+                    b["start"] = round(max(0.0, bs - offset_sec), 3)
+                    b["end"] = round(max(0.0, be - offset_sec), 3)
+                    sliced.append(b)
+            return sliced
+
         with SpeechSession(model,cfg.get("use_cuda",True),cfg.get("whisper_cpu_fallback",True)) as session:
             for i,group in enumerate(groups):
                 check_cancelled(self.cancel)
                 offset = float(group[0].start)
+                end_offset = float(group[-1].end)
                 pct = .03+.5*offset/self.duration
                 label = f"Окно {i+1}/{len(groups)} · сегментов {len(group)} · осталось {self.duration-offset:.0f} с записи"
                 if downloaded_duration:
@@ -334,7 +370,7 @@ class Stream:
                             identity=self.key(group),progress_cb=lambda _,m:self.report("transcribing",pct,label+" · "+m))
                         self.report("discovering",pct,"Поиск событий · "+label)
                         timeline = []
-                        result = analyze_moments(tr,wav,[],video_path=video,top_k=4,max_clip_sec=55,
+                        result = analyze_moments(tr,wav,_window_heatmap(offset, end_offset),video_path=video,top_k=4,max_clip_sec=55,
                                                  cancel_event=self.cancel,event_sink=timeline)
                         candidates = result.get("moments",[])
                         visual_candidates(video,candidates,timeline,tr,self.cancel,cfg.get("gpu_decode",False))
@@ -350,11 +386,64 @@ class Stream:
                     for item in saved[name]:
                         shift(item,offset)
                         output.append(item)
+        chat_thread.join(timeout=5.0)
+        _stitch_boundary_moments(groups, segments, chat_heatmap if chat_ready.is_set() else [], moments, self.duration)
         transcript = dict(segments=segments,model=model,language=lang,duration=self.duration,stream=self.signature)
         for name,value in (("transcript",transcript),("timeline_events",events)):
-            atomic(media.local(media.project_dir(pid)/(name+".json")),json.dumps(value,ensure_ascii=False).encode())
+            atomic(media.local(proj_dir/(name+".json")),json.dumps(value,ensure_ascii=False).encode())
         moments.sort(key=lambda c:-float(c["score"]))
         return transcript,moments
+
+
+def _stitch_boundary_moments(groups, segments, chat_heatmap, moments, total_duration):
+    """Preserve jokes and dialogues that cross 120s Smart Streaming window boundaries."""
+    if len(groups) < 2 or not segments:
+        return
+    from ..ai.moment_intelligence import compute_exclamation_score, compute_repetition_score
+    for idx in range(len(groups) - 1):
+        left_g, right_g = groups[idx], groups[idx + 1]
+        if left_g[0].epoch != right_g[0].epoch:
+            continue
+        seam = float(left_g[-1].end)
+        win_start = max(0.0, seam - 28.0)
+        win_end = min(total_duration, seam + 28.0)
+        seam_segs = [s for s in segments if float(s.get("end", 0)) > win_start and float(s.get("start", 0)) < win_end]
+        if not seam_segs:
+            continue
+        has_left = any(seam - 8.0 <= float(s.get("end", 0)) <= seam + 1.0 for s in seam_segs)
+        has_right = any(seam - 1.0 <= float(s.get("start", 0)) <= seam + 8.0 for s in seam_segs)
+        if not (has_left and has_right):
+            continue
+        if any(float(m.get("start", 0)) < seam - 4.0 and float(m.get("end", 0)) > seam + 4.0 for m in moments):
+            continue
+        text = " ".join(str(s.get("text") or "").strip() for s in seam_segs).strip()
+        if len(text.split()) < 8:
+            continue
+        rep = compute_repetition_score(text)
+        excl = compute_exclamation_score(seam_segs)
+        chat_boost = 0.0
+        for b in chat_heatmap:
+            if float(b.get("end", 0)) > win_start and float(b.get("start", 0)) < win_end:
+                chat_boost = max(chat_boost, float(b.get("laugh", 0)) * 18.0 + float(b.get("hype", 0)) * 12.0)
+        score = round(min(88.0, 46.0 + rep * 22.0 + excl * 16.0 + min(20.0, chat_boost)), 2)
+        if score < 54.0:
+            continue
+        c_start = max(win_start, float(seam_segs[0].get("start", win_start)) - 1.0)
+        c_end = min(win_end, float(seam_segs[-1].get("end", win_end)) + 1.5)
+        if c_end - c_start < 12.0:
+            continue
+        if c_end - c_start > 52.0:
+            c_start = max(0.0, seam - 24.0)
+            c_end = min(total_duration, seam + 24.0)
+        moments.append(dict(
+            start=round(c_start, 3),
+            end=round(c_end, 3),
+            score=score,
+            title="Диалог на стыке сцен",
+            text=text[:400],
+            moment_category="comedy",
+            reasons=["Диалог/шутка на стыке сегментов (контекст сохранён)"],
+        ))
 
 
 def shift(item, offset):
