@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import wave
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from ..core.branding import load_profile
+from ..core.jobs import check_cancelled
 from .director import build_director_plan
 from .moment_intelligence import (
     COMPONENT_LICENSES,
@@ -239,6 +241,7 @@ def analyze_moments(
     free_only: bool = True,
     engine_mode: str = "v3",  # legacy_9factor | v1_spectral | v2 | v3 (Moment Intelligence V3 + AI Director 2.0)
     event_sink: list | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """VANTA Moment Intelligence v2 — 10-Stage Unified Multimodal Highlight Pipeline:
     1) Speech (Faster Whisper) + Silero VAD ONNX + Rolling-Median MAD Audio Baseline
@@ -268,13 +271,16 @@ def analyze_moments(
         timeline.add(TimelineEvent(float(seg["start"]), float(seg["end"]), "speech", "utterance", 0.9))
 
     # Stage 1b: Silero VAD ONNX (fast CPU ONNX, <40 MB RAM)
+    check_cancelled(cancel_event)
     vad_events, vad_used = run_silero_vad_timeline(wav_path) if use_multimodal else ([], False)
     timeline.extend(vad_events)
 
     # Stage 1c: Rolling-Median + MAD Audio Excitement Curve (1s resolution, MIT auto-video-editor)
+    check_cancelled(cancel_event)
     norm_rms_1s, excitement_1s = compute_rolling_audio_excitement(wav_path, hop_sec=1.0) if use_v2_upgrades else (np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32))
 
     # Stage 2: Acoustic Event Detection — Real YAMNet ONNX vs Honest Spectral Heuristic
+    check_cancelled(cancel_event)
     acoustic_backend = "disabled"
     acoustic_events: list[TimelineEvent] = []
     if use_multimodal:
@@ -291,6 +297,7 @@ def analyze_moments(
     timeline.extend(acoustic_events)
 
     # Stream-level webcam verification (prevents false positives & wasted CPU on no-webcam streams)
+    check_cancelled(cancel_event)
     webcam_info = {"has_webcam": True, "corner": None, "hits": 0, "samples": 0}
     if use_v2_upgrades and video_path and Path(video_path).exists():
         webcam_info = detect_stream_webcam(Path(video_path), duration)
@@ -314,6 +321,7 @@ def analyze_moments(
     candidates: list[dict[str, Any]] = []
     t = 0.0
     while t < max(1.0, duration - 10.0):
+        check_cancelled(cancel_event)
         w_end = min(duration, t + window_sec)
         while left_ptr < n_segs and float(segments[left_ptr]["end"]) <= t:
             left_ptr += 1

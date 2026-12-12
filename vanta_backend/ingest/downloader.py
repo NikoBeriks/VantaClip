@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -12,6 +14,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..config import PROJECTS_DIR, ensure_dirs
+from ..core.jobs import JobCancelledError, check_cancelled, kill_process_tree, run_cancellable_subprocess
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ProgressCb = Callable[[float, str], None]
@@ -69,12 +72,20 @@ def probe_media(path: Path) -> dict[str, Any]:
     }
 
 
-def extract_audio_wav(video_path: Path, audio_out: Path) -> Path:
+def extract_audio_wav(
+    video_path: Path,
+    audio_out: Path,
+    cancel_event: threading.Event | None = None,
+) -> Path:
     """Extract 16 kHz mono PCM WAV for low-memory Whisper & audio analysis."""
     if audio_out.exists() and audio_out.stat().st_size > 1024:
         return audio_out
+    check_cancelled(cancel_event)
+    tmp_out = audio_out.with_name(audio_out.stem + ".tmp.wav")
+    tmp_out.unlink(missing_ok=True)
     cmd = [
         "ffmpeg",
+        "-nostdin",
         "-y",
         "-i",
         str(video_path),
@@ -85,10 +96,17 @@ def extract_audio_wav(video_path: Path, audio_out: Path) -> Path:
         "16000",
         "-ac",
         "1",
-        str(audio_out),
+        str(tmp_out),
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-    return audio_out
+    try:
+        res = run_cancellable_subprocess(cmd, cancel_event=cancel_event)
+        if res.returncode != 0 or not tmp_out.exists():
+            raise RuntimeError(f"ffmpeg audio extraction failed ({res.returncode})")
+        os.replace(tmp_out, audio_out)
+        return audio_out
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
 
 
 def fetch_url_metadata(url: str) -> dict[str, Any]:
@@ -119,6 +137,7 @@ def download_twitch_chat(
     out_json: Path,
     max_pages: int = 2500,
     progress_cb: ProgressCb | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Download full Twitch VOD chat comments via public GQL API (Clean Room) with caching."""
     done_marker = out_json.with_suffix(".done")
@@ -166,6 +185,7 @@ def download_twitch_chat(
     session = requests.Session()
     retries_left = 3
     for page in range(max_pages):
+        check_cancelled(cancel_event)
         variables: dict[str, Any] = {"videoID": video_id}
         if cursor:
             variables["cursor"] = cursor
@@ -225,6 +245,7 @@ def ingest_source(
     progress_cb: ProgressCb | None = None,
     max_height: int = 720,
     download_section: tuple[float, float] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Download or import video, extract 16 kHz WAV audio, and fetch chat if Twitch."""
     ensure_dirs()
@@ -253,6 +274,7 @@ def ingest_source(
             pass
 
         if not (video_path.exists() and video_path.stat().st_size > 100_000):
+            check_cancelled(cancel_event)
             if progress_cb:
                 progress_cb(0.15, f"Downloading video from {platform}...")
             fmt = f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_height}][ext=mp4]/best[height<={max_height}]/best"
@@ -283,24 +305,37 @@ def ingest_source(
                 creationflags=NO_WINDOW,
             )
             assert proc.stdout is not None
+            stop_watch = threading.Event()
+            if cancel_event is not None:
+                def _watch():
+                    while not stop_watch.wait(0.1):
+                        if cancel_event.is_set():
+                            kill_process_tree(proc)
+                            return
+                threading.Thread(target=_watch, daemon=True).start()
             try:
                 for line in proc.stdout:
+                    check_cancelled(cancel_event)
                     m = re.search(r"(\d+(?:\.\d+)?)%", line)
                     if m and progress_cb:
                         pct = min(float(m.group(1)) / 100.0, 1.0)
                         progress_cb(0.15 + pct * 0.55, f"Downloading: {pct * 100:.1f}%")
             except BaseException:
-                proc.kill()
-                proc.wait()
+                stop_watch.set()
+                kill_process_tree(proc)
                 raise
+            finally:
+                stop_watch.set()
             rc = proc.wait()
+            check_cancelled(cancel_event)
             if rc != 0 or not video_path.exists():
                 raise RuntimeError(f"yt-dlp failed with exit code {rc}")
 
         if platform == "twitch":
+            check_cancelled(cancel_event)
             if progress_cb:
                 progress_cb(0.75, "Downloading Twitch chat...")
-            download_twitch_chat(source, chat_path, progress_cb=progress_cb)
+            download_twitch_chat(source, chat_path, progress_cb=progress_cb, cancel_event=cancel_event)
         else:
             if not chat_path.exists():
                 chat_path.write_text("[]", encoding="utf-8")
@@ -308,9 +343,10 @@ def ingest_source(
     if not chat_path.exists():
         chat_path.write_text("[]", encoding="utf-8")
 
+    check_cancelled(cancel_event)
     if progress_cb:
         progress_cb(0.85, "Extracting 16 kHz mono audio...")
-    extract_audio_wav(video_path, audio_path)
+    extract_audio_wav(video_path, audio_path, cancel_event=cancel_event)
     media_info = probe_media(video_path)
 
     if progress_cb:

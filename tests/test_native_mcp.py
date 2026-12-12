@@ -99,6 +99,7 @@ def _setup_isolated_service(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(jobs, "DB_PATH", db_path)
     monkeypatch.setattr(native_service, "POLICY", policy_path)
+    monkeypatch.setattr(native_service, "CLIENT_TOKENS_PATH", data_dir / "client_tokens.dpapi")
     monkeypatch.setattr(bridge, "DESCRIPTOR", data_dir / "runtime.dpapi")
 
     # Save a clean test profile with handles
@@ -688,14 +689,15 @@ def test_a14_idempotency_and_job_control(tmp_path: Path, monkeypatch):
     assert _call(svc, "pause_job", {"job_id": j1["job_id"]})["data"]["status"] == "paused"
     assert _call(svc, "resume_job", {"job_id": j1["job_id"]})["data"]["status"] == "queued"
 
-    # Running in rendering stage cannot pause or cancel
-    store.update_job(j1["job_id"], status="running", stage="rendering")
+    # Running in finalizing stage cannot pause or cancel (atomic commit stage)
+    store.update_job(j1["job_id"], status="running", stage="finalizing")
     assert _call(svc, "pause_job", {"job_id": j1["job_id"]})["error"]["code"] == "pause_unsupported"
     assert _call(svc, "cancel_job", {"job_id": j1["job_id"]})["error"]["code"] == "cancel_unsupported"
 
-    # Running in transcribing stage transitions to cancelling
-    store.update_job(j1["job_id"], status="running", stage="transcribing")
-    assert _call(svc, "cancel_job", {"job_id": j1["job_id"]})["data"]["stage"] == "cancelling"
+    # Running in rendering, importing, analyzing, and transcribing stages transitions to cancelling
+    for stg in ("importing", "transcribing", "analyzing", "rendering"):
+        store.update_job(j1["job_id"], status="running", stage=stg)
+        assert _call(svc, "cancel_job", {"job_id": j1["job_id"]})["data"]["stage"] == "cancelling"
 
 
 # ---------------------------------------------------------------------------
@@ -833,3 +835,257 @@ def test_a16_filesystem_boundary_defenses(tmp_path: Path):
         assert e.value.code == "reparse_point"
     finally:
         subprocess.run(["cmd", "/c", "rmdir", str(junc)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------------------
+# Hardening #1: Legacy Project ID compatibility (e.g. vod_2953980180_full)
+# ---------------------------------------------------------------------------
+
+def test_hardening_legacy_project_ids_and_path_safety(tmp_path: Path, monkeypatch):
+    svc, store, _, data_dir = _setup_isolated_service(tmp_path, monkeypatch)
+    svc.configure(Policy(enabled=True, permissions=list(ROLES), sources=[]))
+
+    legacy_id = "vod_2953980180_full"
+    pdir = data_dir / "projects" / legacy_id
+    vid = _make_tiny_mp4(pdir / "source.mp4", duration=4.0)
+    now = time.time()
+    with sqlite3.connect(data_dir / "vanta.db") as db:
+        db.execute(
+            "INSERT INTO projects(id,title,source_url,platform,video_path,duration,game_hint,moments_json,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (legacy_id, "Legacy VOD", "", "twitch", str(vid), 4.0, "minecraft",
+             json.dumps([{"title": "Funny", "start": 0.5, "end": 3.5, "score": 90, "text": "test", "reasons": ["ok"]}]),
+             now, now),
+        )
+
+    # Read, probe, moments, and clip creation all succeed on legacy ID
+    assert _call(svc, "get_project", {"project_id": legacy_id})["data"]["id"] == legacy_id
+    assert _call(svc, "get_media_info", {"project_id": legacy_id})["data"]["duration"] >= 3.5
+    assert _call(svc, "find_moments", {"project_id": legacy_id})["data"]["total"] == 1
+    created = _call(svc, "create_clip", {"project_id": legacy_id, "title": "Legacy Clip", "start": 0.5, "end": 3.5})
+    assert "data" in created and created["data"]["version"] == 1
+
+    # Path traversal / reserved names are still strictly rejected
+    for bad_id in ("../escape", "a/b", "CON", "bad.id", "_leading", "a:b"):
+        res = _call(svc, "get_project", {"project_id": bad_id})
+        assert "error" in res
+
+
+# ---------------------------------------------------------------------------
+# Hardening #4: Separate Codex & Antigravity permissions + cryptographic token auth
+# ---------------------------------------------------------------------------
+
+def test_hardening_separate_client_permissions_and_token_auth(tmp_path: Path, monkeypatch):
+    from vanta_backend.native.service import ClientPolicy
+
+    svc, store, _, _ = _setup_isolated_service(tmp_path, monkeypatch)
+    svc.configure(Policy(
+        enabled=True,
+        permissions=["Read"],
+        clients={
+            "codex": ClientPolicy(enabled=True, permissions=["Read"]),
+            "antigravity": ClientPolicy(enabled=True, permissions=list(ROLES)),
+        },
+        sources=[],
+    ))
+
+    def _call_with(token, name, args=None, extra=None):
+        msg = {"op": "tool", "session": "s_" + (token or "none")[:8], "protocol": "2025-11-25",
+               "name": name, "args": args or {}}
+        if token is not None:
+            msg["client_token"] = token
+        if extra:
+            msg.update(extra)
+        return svc.handle(msg)
+
+    # 1. Spoofed plain client name without cryptographic token is REJECTED
+    spoof = _call_with(None, "get_app_status", extra={"client": "antigravity", "client_id": "antigravity"})
+    assert spoof["error"]["code"] == "client_auth_required"
+
+    # 2. Invalid token is REJECTED
+    bad = _call_with("0" * 64, "get_app_status")
+    assert bad["error"]["code"] == "client_auth_required"
+
+    # 3. Codex (Read-only) can read status/projects, CANNOT create_project
+    codex_tok = svc.client_tokens["codex"]
+    agy_tok = svc.client_tokens["antigravity"]
+    st_codex = _call_with(codex_tok, "get_app_status")
+    assert st_codex["data"]["client"] == "codex"
+    assert _call_with(codex_tok, "create_project", {"title": "Denied"})["error"]["code"] == "permission_denied"
+
+    # 4. Antigravity (full grants) CAN create_project on the same backend
+    created = _call_with(agy_tok, "create_project", {"title": "Allowed By AGY"})
+    assert created["data"]["title"] == "Allowed By AGY"
+    # Codex sees the project created by Antigravity (shared backend)
+    listed = _call_with(codex_tok, "list_projects")
+    assert any(p["title"] == "Allowed By AGY" for p in listed["data"]["items"])
+
+    # 5. Rotating Codex token invalidates old Codex token immediately without affecting Antigravity
+    new_codex_tok = svc.rotate_client_token("codex")
+    assert new_codex_tok != codex_tok
+    assert _call_with(codex_tok, "get_app_status")["error"]["code"] == "client_auth_required"
+    assert _call_with(new_codex_tok, "get_app_status")["data"]["client"] == "codex"
+    assert _call_with(agy_tok, "get_app_status")["data"]["client"] == "antigravity"
+
+
+# ---------------------------------------------------------------------------
+# Hardening #2: Active cancellation of download, analysis, and FFmpeg render
+# ---------------------------------------------------------------------------
+
+def test_hardening_active_cancellation_and_no_corrupted_exports(tmp_path: Path, monkeypatch):
+    import threading
+    from vanta_backend.core.jobs import JobCancelledError, run_cancellable_subprocess
+    from vanta_backend.video import renderer
+
+    # 1. Cancellable subprocess kills active FFmpeg cleanly
+    ev = threading.Event()
+    out_tmp = tmp_path / "cancel_out.mp4"
+    def _trigger_cancel():
+        time.sleep(0.35)
+        ev.set()
+    threading.Thread(target=_trigger_cancel, daemon=True).start()
+    with pytest.raises(JobCancelledError):
+        run_cancellable_subprocess(
+            ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=duration=60:size=640x360:rate=25",
+             "-c:v", "libx264", "-preset", "slow", str(out_tmp)],
+            cancel_event=ev,
+        )
+
+    # 2. Active Queue render cancellation removes unfinished export folder (no corrupted clip.mp4)
+    svc, store, _, data_dir = _setup_isolated_service(tmp_path, monkeypatch)
+    svc.configure(Policy(enabled=True, permissions=list(ROLES), sources=[]))
+    proj = store.create_project("Cancel Render", "", "local")
+    pid = proj["id"]
+    vid = _make_tiny_mp4(data_dir / "projects" / pid / "source.mp4", duration=4.0)
+    store.update_project(pid, video_path=str(vid), duration=4.0)
+    cid = _call(svc, "create_clip", {"project_id": pid, "title": "CancelMe", "start": 0.0, "end": 4.0})["data"]["clip_id"]
+    _call(svc, "set_caption_visibility", {"clip_id": cid, "expected_version": 1, "add_subtitles": False})
+
+    started = threading.Event()
+    orig_render = svc.api.render_clip
+    def _slow_render(*args, cancel_event=None, **kwargs):
+        started.set()
+        for _ in range(50):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("cancelled")
+            time.sleep(0.05)
+        return orig_render(*args, cancel_event=cancel_event, **kwargs)
+
+    monkeypatch.setattr(svc.api, "render_clip", _slow_render)
+    job = _call(svc, "render_clip", {"clip_id": cid, "expected_version": 2, "idempotency_key": "cancel_r1"})["data"]
+    assert started.wait(timeout=5.0)
+    c_res = _call(svc, "cancel_job", {"job_id": job["job_id"]})
+    assert "data" in c_res
+    # Wait for worker thread to finish cancellation
+    deadline = time.monotonic() + 5.0
+    st = None
+    while time.monotonic() < deadline:
+        st = _call(svc, "get_job_status", {"job_id": job["job_id"]})["data"]
+        if st["status"] == "cancelled":
+            break
+        time.sleep(0.05)
+    assert st["status"] == "cancelled"
+    # Unfinished native export directory must be completely cleaned up
+    native_dir = data_dir / "exports" / "native"
+    assert not native_dir.exists() or list(native_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Hardening #3: Safe automatic cleanup of orphaned temp files after crash
+# ---------------------------------------------------------------------------
+
+def test_hardening_orphan_temp_cleanup_preserves_user_data(tmp_path: Path, monkeypatch):
+    from vanta_backend.native.queue import cleanup_orphaned_temp_files
+
+    svc, store, _, data_dir = _setup_isolated_service(tmp_path, monkeypatch)
+    proj = store.create_project("Keep Me", "", "local")
+    pid = proj["id"]
+    pdir = data_dir / "projects" / pid
+    pdir.mkdir(parents=True, exist_ok=True)
+
+    # Valuable user data & caches that MUST be preserved
+    src_mp4 = pdir / "source.mp4"
+    src_mp4.write_bytes(b"real_source")
+    wav_ok = pdir / "audio_16k.wav"
+    wav_ok.write_bytes(b"real_wav")
+    tr_ok = pdir / "transcript.json"
+    tr_ok.write_text('{"segments":[]}', encoding="utf-8")
+    model_cache = data_dir / "cache" / "yamnet.onnx"
+    model_cache.write_bytes(b"model_weights")
+
+    # Committed render that MUST be preserved (except its internal .work_clip scratch)
+    good_rid = "a1b2c3d4e5f6"
+    good_dir = data_dir / "exports" / "native" / good_rid
+    (good_dir / ".work_clip").mkdir(parents=True, exist_ok=True)
+    (good_dir / ".work_clip" / "trimmed.mp4").write_bytes(b"scratch")
+    good_mp4 = good_dir / "clip.mp4"
+    good_mp4.write_bytes(b"finished_clip")
+    with sqlite3.connect(data_dir / "vanta.db") as db:
+        db.execute("INSERT INTO native_renders VALUES(?,?,?,?,?,?,?)",
+                   (good_rid, pid, "111111111111", 1, 0, "{}", time.time()))
+
+    # Orphaned temp files that MUST be removed
+    orphan_root_tmp = data_dir / "deadbeef.tmp"
+    orphan_root_tmp.write_bytes(b"partial_atomic")
+    orphan_wav_tmp = pdir / "audio_16k.tmp.wav"
+    orphan_wav_tmp.write_bytes(b"partial_wav")
+    orphan_render_dir = data_dir / "exports" / "native" / "deadbeef0000"
+    orphan_render_dir.mkdir(parents=True, exist_ok=True)
+    (orphan_render_dir / "clip.tmp.mp4").write_bytes(b"corrupt_partial")
+
+    report = cleanup_orphaned_temp_files(store)
+    assert report["removed_files"] >= 2
+    assert report["removed_dirs"] >= 2
+
+    # Orphans gone
+    assert not orphan_root_tmp.exists()
+    assert not orphan_wav_tmp.exists()
+    assert not orphan_render_dir.exists()
+    assert not (good_dir / ".work_clip").exists()
+
+    # User data, finished clips, models, and DB preserved
+    assert src_mp4.exists()
+    assert wav_ok.exists()
+    assert tr_ok.exists()
+    assert model_cache.exists()
+    assert good_mp4.exists()
+    assert (data_dir / "vanta.db").exists()
+
+
+# ---------------------------------------------------------------------------
+# Hardening #5: Windows TOCTOU handle verification & share-mode lock
+# ---------------------------------------------------------------------------
+
+def test_hardening_windows_toctou_handle_verification(tmp_path: Path):
+    good = _make_tiny_mp4(tmp_path / "toctou_ok.mp4", duration=2.0)
+    with media.open_verified_readonly(good, [tmp_path]) as fh:
+        hdr = fh.read(12)
+        assert hdr[4:8] == b"ftyp"
+        # While verified handle is open with FILE_SHARE_READ only, concurrent write/delete must fail on Windows
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                good.unlink()
+            with pytest.raises(PermissionError):
+                good.open("ab").close()
+
+
+# ---------------------------------------------------------------------------
+# Hardening #7: PyAV + Python 3.14 audio decoding compatibility
+# ---------------------------------------------------------------------------
+
+def test_hardening_pyav_python314_audio_decode_compat(tmp_path: Path):
+    import numpy as np
+    from vanta_backend.ai.transcriber import decode_audio_compat, install_faster_whisper_audio_patch
+
+    mp4 = _make_tiny_mp4(tmp_path / "audio_test.mp4", duration=2.0)
+    arr = decode_audio_compat(mp4, sampling_rate=16000)
+    assert isinstance(arr, np.ndarray) and arr.dtype == np.float32
+    assert len(arr) > 20000
+
+    # Verify patched faster_whisper.audio.decode_audio works directly on string paths on Python 3.14 + av 19.1.0
+    install_faster_whisper_audio_patch()
+    import faster_whisper.audio as fwa
+    arr2 = fwa.decode_audio(str(mp4), sampling_rate=16000)
+    assert isinstance(arr2, np.ndarray) and arr2.dtype == np.float32
+    assert len(arr2) > 20000
+

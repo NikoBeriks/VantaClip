@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -13,6 +15,100 @@ from typing import Any
 from ..config import DB_PATH, ensure_dirs
 
 _DB_LOCK = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when an active job is cooperatively or forcefully cancelled."""
+
+
+def check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("cancelled")
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a child process and its Windows process tree cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW,
+                timeout=10,
+            )
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+
+
+def run_cancellable_subprocess(
+    cmd: list[str],
+    cancel_event: threading.Event | None = None,
+    cwd: str | None = None,
+    capture_stderr: bool = True,
+    text: bool = True,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a subprocess while polling cancel_event so FFmpeg/yt-dlp can be cancelled cleanly."""
+    check_cancelled(cancel_event)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
+        text=text,
+        creationflags=_NO_WINDOW,
+    )
+    stderr_chunks: list[str | bytes] = []
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            data = proc.stderr.read()
+            if data:
+                stderr_chunks.append(data)
+        except Exception:
+            pass
+
+    drain = threading.Thread(target=_drain_stderr, daemon=True)
+    drain.start()
+    start_t = time.monotonic()
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                kill_process_tree(proc)
+                drain.join(timeout=2)
+                raise JobCancelledError("cancelled")
+            if timeout is not None and (time.monotonic() - start_t) > timeout:
+                kill_process_tree(proc)
+                drain.join(timeout=2)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.1)
+    except BaseException:
+        if proc.poll() is None:
+            kill_process_tree(proc)
+        drain.join(timeout=2)
+        raise
+    drain.join(timeout=2)
+    err_out = ("".join(stderr_chunks) if text else b"".join(stderr_chunks)) if stderr_chunks else ("" if text else b"")
+    return subprocess.CompletedProcess(cmd, proc.returncode, "", err_out)
 
 
 def _connect(db_path: Path = DB_PATH) -> sqlite3.Connection:

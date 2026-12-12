@@ -12,8 +12,10 @@ Single composition pipeline combining:
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ import numpy as np
 from ..ai.director import normalize_layout_id
 from ..core.branding import SAFE_ZONES, load_profile, resolve_overlay_placeholders
 from ..core.hardware import get_system_status
+from ..core.jobs import check_cancelled, run_cancellable_subprocess
 from ..ingest.downloader import probe_media
 from .banners import (
     build_rotating_profile_banners,
@@ -350,7 +353,7 @@ def _build_banners_ffmpeg_plan(
     return input_args, chains, cur, inp_idx, boxes_out
 
 
-def _assemble_segments(source: Path, segments: list[dict], dest: Path) -> None:
+def _assemble_segments(source: Path, segments: list[dict], dest: Path, cancel_event: threading.Event | None = None) -> None:
     """Seek each range independently. Never decode the gaps in a long VOD."""
     inputs, filters, labels = [], [], []
     for i, span in enumerate(segments):
@@ -359,10 +362,14 @@ def _assemble_segments(source: Path, segments: list[dict], dest: Path) -> None:
         filters.extend([f"[{i}:v]setpts=PTS-STARTPTS[v{i}]", f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]"])
         labels.append(f"[v{i}][a{i}]")
     filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=1[v][a]")
-    subprocess.run(["ffmpeg", "-nostdin", "-y", *inputs, "-filter_complex", ";".join(filters),
-                    "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
-                    "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dest)],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+    res = run_cancellable_subprocess(
+        ["ffmpeg", "-nostdin", "-y", *inputs, "-filter_complex", ";".join(filters),
+         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(dest)],
+        cancel_event=cancel_event,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg segment assembly failed ({res.returncode}): {str(res.stderr)[-500:]}")
 
 
 def render_clip(
@@ -415,6 +422,7 @@ def render_clip(
     caption_bottom: float | None = None,
     caption_highlight: str | None = None,
     cues: list[dict] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Render a clip to MP4 using NVENC (GTX 1660 SUPER) or CPU with bt709 color & Visual QC 2.0."""
     if template and template in STYLE_TEMPLATES:
@@ -437,13 +445,16 @@ def render_clip(
 
     work_dir = out_mp4.parent / f".work_{out_mp4.stem}"
     work_dir.mkdir(parents=True, exist_ok=True)
+    check_cancelled(cancel_event)
     if source_segments:
         assembled = work_dir / "trimmed.mp4"
-        _assemble_segments(video_path, source_segments, assembled)
+        _assemble_segments(video_path, source_segments, assembled, cancel_event=cancel_event)
         video_path = assembled
 
     # Real webcam detection (MediaPipe BlazeFace + liveness check) + Adaptive Smart Framing
+    check_cancelled(cancel_event)
     face_info = detect_face_track(video_path, start_sec, end_sec, sample_fps=1.2)
+    check_cancelled(cancel_event)
     framing_plan = analyze_scene_framing(video_path, start_sec, end_sec, game_hint=game_hint, face_info=face_info)
     has_real_cam = bool(face_info.get("is_real_webcam")) or (cam1_crop is not None)
     if source_segments:
@@ -509,9 +520,10 @@ def render_clip(
             trimmed_src = video_path
         elif len(keep_ranges) <= 1:
             r0, r1 = keep_ranges[0]
-            subprocess.run(
+            res_trim = run_cancellable_subprocess(
                 [
                     "ffmpeg",
+                    "-nostdin",
                     "-y",
                     "-ss",
                     f"{start_sec + r0:.3f}",
@@ -533,11 +545,10 @@ def render_clip(
                     "yuv420p",
                     str(trimmed_src),
                 ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=NO_WINDOW,
+                cancel_event=cancel_event,
             )
+            if res_trim.returncode != 0:
+                raise RuntimeError(f"FFmpeg trim failed ({res_trim.returncode}): {str(res_trim.stderr)[-500:]}")
         else:
             v_parts, a_parts = [], []
             for idx, (r0, r1) in enumerate(keep_ranges):
@@ -546,9 +557,10 @@ def render_clip(
                 a_parts.append(f"[0:a]atrim=start={r0:.3f}:duration={d_seg:.3f},asetpts=PTS-STARTPTS[a{idx}]")
             concat_in = "".join(f"[v{i}][a{i}]" for i in range(len(keep_ranges)))
             fc = ";".join(v_parts + a_parts) + f";{concat_in}concat=n={len(keep_ranges)}:v=1:a=1[outv][outa]"
-            subprocess.run(
+            res_trim = run_cancellable_subprocess(
                 [
                     "ffmpeg",
+                    "-nostdin",
                     "-y",
                     "-ss",
                     f"{start_sec:.3f}",
@@ -576,11 +588,10 @@ def render_clip(
                     "yuv420p",
                     str(trimmed_src),
                 ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=NO_WINDOW,
+                cancel_event=cancel_event,
             )
+            if res_trim.returncode != 0:
+                raise RuntimeError(f"FFmpeg concat trim failed ({res_trim.returncode}): {str(res_trim.stderr)[-500:]}")
 
         trimmed_info = probe_media(trimmed_src)
         trimmed_dur = max(1.0, float(trimmed_info.get("duration") or dur))
@@ -825,13 +836,20 @@ def render_clip(
                 "bt709",
                 "-movflags",
                 "+faststart",
-                str(out_mp4),
+                str(out_mp4.with_suffix(".tmp.mp4")),
             ]
         )
 
-        proc = subprocess.run(cmd, cwd=str(work_dir), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, creationflags=NO_WINDOW)
-        if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg render failed ({proc.returncode}): {proc.stderr[-700:]}")
+        tmp_mp4 = out_mp4.with_suffix(".tmp.mp4")
+        tmp_mp4.unlink(missing_ok=True)
+        try:
+            proc = run_cancellable_subprocess(cmd, cancel_event=cancel_event, cwd=str(work_dir))
+            if proc.returncode != 0:
+                raise RuntimeError(f"FFmpeg render failed ({proc.returncode}): {str(proc.stderr)[-700:]}")
+            os.replace(tmp_mp4, out_mp4)
+        except BaseException:
+            tmp_mp4.unlink(missing_ok=True)
+            raise
 
         last_qc = run_visual_qc_v2(
             out_mp4,

@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 ROLES = ("Read", "Analyze", "Edit", "Render", "Export", "Manage")
 Id = Annotated[str, Field(pattern=r"^[a-f0-9]{12}$")]
+ProjectId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")]
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 Text = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[^\\{}\x00-\x1f]+$")]
 Sec = Annotated[float, Field(ge=0, le=604800)]
@@ -148,7 +149,7 @@ def register(names, description, role="Read", **fields):
 
 
 page = dict(offset=(Index, 0), limit=(Annotated[int, Field(ge=1, le=50)], 20))
-project = dict(project_id=Id)
+project = dict(project_id=ProjectId)
 clip = dict(clip_id=Id)
 edit = dict(**clip, expected_version=Version)
 job = dict(job_id=Id)
@@ -164,7 +165,7 @@ register("list_projects", "Page through project summaries.", **page)
 register("get_project get_project_assets get_project_state", "Project metadata, available assets and clip revisions.", **project, **page)
 register("get_operation_history", "Recent operations without arguments.", **page)
 register("create_project", "Create an empty project for later import.", "Edit", title=Text)
-dest = dict(project_id=(Id | None, None), **key)
+dest = dict(project_id=(ProjectId | None, None), **key)
 register("import_stream", "Queue public YouTube/Twitch VOD into a new or empty project.", "Analyze",
          url=Annotated[str, Field(max_length=256)], **dest)
 register("import_local_video", "Queue a video under a desktop-approved root.", "Analyze",

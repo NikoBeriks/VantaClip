@@ -3,17 +3,103 @@
 from __future__ import annotations
 
 import gc
+import io
 import json
+import subprocess
+import threading
 import wave
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable, Union
 
 import numpy as np
 
 from ..core.hardware import SequentialGPUSession, pick_whisper_config, register_cuda_dlls
+from ..core.jobs import check_cancelled
 
 CHUNK_SECONDS = 600.0  # 10-minute chunks to bound RAM & enable resume
 ProgressCb = Callable[[float, str], None]
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_FW_PATCHED = False
+
+
+def decode_audio_compat(
+    input_file: Union[str, Path, BinaryIO],
+    sampling_rate: int = 16000,
+    split_stereo: bool = False,
+) -> Union[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """Decode audio robustly on Python 3.14 + PyAV 19+ (where metadata_errors was removed),
+    with an automatic FFmpeg PCM pipe fallback when PyAV cannot open the input.
+    """
+    path_str = str(input_file) if isinstance(input_file, (str, Path)) else None
+    try:
+        import av  # type: ignore[import-untyped]
+
+        resampler = av.audio.resampler.AudioResampler(
+            format="s16",
+            layout="mono" if not split_stereo else "stereo",
+            rate=sampling_rate,
+        )
+        raw_buffer = io.BytesIO()
+        dtype = np.int16
+        open_target = path_str if path_str is not None else input_file
+        with av.open(open_target, mode="r") as container:
+            for frame in container.decode(audio=0):
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()
+                    dtype = arr.dtype
+                    raw_buffer.write(arr.tobytes())
+            for resampled in resampler.resample(None):
+                arr = resampled.to_ndarray()
+                dtype = arr.dtype
+                raw_buffer.write(arr.tobytes())
+        del resampler
+        audio = np.frombuffer(raw_buffer.getbuffer(), dtype=dtype).astype(np.float32) / 32768.0
+        if split_stereo:
+            return audio[0::2], audio[1::2]
+        return audio
+    except Exception:
+        if path_str is None:
+            raise
+        channels = "2" if split_stereo else "1"
+        raw = subprocess.check_output(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-i", path_str,
+                "-vn", "-f", "s16le", "-acodec", "pcm_s16le",
+                "-ac", channels, "-ar", str(sampling_rate), "pipe:1",
+            ],
+            stderr=subprocess.PIPE,
+            creationflags=_NO_WINDOW,
+        )
+        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if split_stereo:
+            return audio[0::2], audio[1::2]
+        return audio
+
+
+def install_faster_whisper_audio_patch() -> None:
+    """Patch faster_whisper.decode_audio so string paths work with PyAV 19+ on Python 3.14."""
+    global _FW_PATCHED
+    if _FW_PATCHED:
+        return
+    try:
+        import faster_whisper.audio as fwa  # type: ignore[import-untyped]
+        import faster_whisper.transcribe as fwt  # type: ignore[import-untyped]
+
+        orig_decode = fwa.decode_audio
+
+        def _patched_decode(input_file, sampling_rate=16000, split_stereo=False):
+            try:
+                return orig_decode(input_file, sampling_rate=sampling_rate, split_stereo=split_stereo)
+            except TypeError as exc:
+                if "metadata_errors" in str(exc):
+                    return decode_audio_compat(input_file, sampling_rate=sampling_rate, split_stereo=split_stereo)
+                raise
+
+        fwa.decode_audio = _patched_decode
+        fwt.decode_audio = _patched_decode
+        _FW_PATCHED = True
+    except Exception:
+        pass
 
 
 def _read_wav_chunk(wav_path: Path, start_sec: float, duration_sec: float) -> tuple[np.ndarray, int]:
@@ -45,6 +131,7 @@ def transcribe_audio_chunked(
     language: str | None = "ru",
     use_cuda: bool = True,
     progress_cb: ProgressCb | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Transcribe WAV audio in 10-minute chunks with per-chunk disk caching."""
     transcript_out = project_dir / "transcript.json"
@@ -71,7 +158,9 @@ def transcribe_audio_chunked(
     missing = [i for i in range(num_chunks) if not (chunks_dir / f"chunk_{i:04d}.json").exists()]
 
     if missing:
+        check_cancelled(cancel_event)
         register_cuda_dlls()
+        install_faster_whisper_audio_patch()
         with SequentialGPUSession("faster-whisper"):
             from faster_whisper import WhisperModel
 
@@ -86,6 +175,7 @@ def transcribe_audio_chunked(
 
             try:
                 for idx in range(num_chunks):
+                    check_cancelled(cancel_event)
                     chunk_file = chunks_dir / f"chunk_{idx:04d}.json"
                     if chunk_file.exists():
                         continue

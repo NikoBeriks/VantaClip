@@ -137,3 +137,14 @@ def install(app):
             return Response(status_code=400)
         return service.panel()
 
+    @app.post("/api/native/rotate-token/{client_id}")
+    def rotate_token(client_id: str, request: Request):
+        if request.headers.get("x-vanta-local") != "settings":
+            return Response(status_code=403)
+        service = app.state.gateway.service
+        try:
+            service.rotate_client_token(client_id)
+        except (Fault, OSError, ValueError):
+            return Response(status_code=400)
+        return service.panel()
+

@@ -1,7 +1,11 @@
 """Read-only projections and local media boundary."""
 import base64
+from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 import io
 import json
+import msvcrt
 import os
 from pathlib import Path
 import re
@@ -18,7 +22,130 @@ from .contract import require
 
 VIDEO = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 VOD = re.compile(r"https://(?:(?:www\.)?twitch\.tv/videos/[0-9]{1,20}|(?:(?:www\.)?youtube\.com/watch\?v=|youtu\.be/)[a-zA-Z0-9_-]{11})")
+PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 DECODER = threading.BoundedSemaphore(1)
+
+# Win32 constants for TOCTOU-hardened handle opening (note: does not isolate against
+# processes running under the same Windows user account, which share user-level privileges).
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ = 0x00000001
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_VOLUME_NAME_DOS = 0x0
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", _FILETIME),
+        ("ftLastAccessTime", _FILETIME),
+        ("ftLastWriteTime", _FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+if os.name == "nt":
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _CreateFileW = _k32.CreateFileW
+    _CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _CreateFileW.restype = wintypes.HANDLE
+
+    _GetFileInformationByHandle = _k32.GetFileInformationByHandle
+    _GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    _GetFileInformationByHandle.restype = wintypes.BOOL
+
+    _GetFinalPathNameByHandleW = _k32.GetFinalPathNameByHandleW
+    _GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    _GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    _CloseHandle = _k32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
+
+
+def _strip_dos_prefix(raw: str) -> str:
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+@contextmanager
+def open_verified_readonly(path: Path, roots: list[Path] | None = None):
+    """Open a regular local file on Windows with TOCTOU mitigation:
+    - Uses FILE_FLAG_OPEN_REPARSE_POINT so a swapped symlink/junction is opened itself and rejected.
+    - Uses FILE_SHARE_READ only (denies concurrent write/delete/rename while open).
+    - Verifies attributes, link count == 1, and GetFinalPathNameByHandleW against expected path & roots.
+    Yields a Python binary file object backed by the verified OS handle.
+    """
+    p = local(path)
+    if roots is not None:
+        require(any(p == r or p.is_relative_to(r) for r in roots), "access_denied")
+    if os.name != "nt":
+        require(p.is_file() and p.stat().st_nlink == 1, "unavailable")
+        with p.open("rb") as f:
+            yield f
+        return
+
+    handle = _CreateFileW(
+        str(p),
+        _GENERIC_READ,
+        _FILE_SHARE_READ,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle in (None, 0, _INVALID_HANDLE_VALUE):
+        raise_code = "unavailable"
+        require(False, raise_code)
+    fd = None
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        require(bool(_GetFileInformationByHandle(handle, ctypes.byref(info))), "unavailable")
+        require(not (info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT), "reparse_point")
+        require(not (info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY), "unavailable")
+        require(info.nNumberOfLinks == 1, "hard_link")
+
+        buf_len = _GetFinalPathNameByHandleW(handle, None, 0, _VOLUME_NAME_DOS)
+        require(buf_len > 0, "invalid_path")
+        buf = ctypes.create_unicode_buffer(buf_len + 1)
+        written = _GetFinalPathNameByHandleW(handle, buf, buf_len + 1, _VOLUME_NAME_DOS)
+        require(written > 0, "invalid_path")
+        final_path = Path(_strip_dos_prefix(buf.value))
+        require(os.path.normcase(str(final_path)) == os.path.normcase(str(p)), "invalid_path")
+        if roots is not None:
+            require(any(final_path == r or final_path.is_relative_to(r) for r in roots), "access_denied")
+
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        handle = None  # Ownership transferred to fd / Python file object
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            yield f
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        elif handle not in (None, 0, _INVALID_HANDLE_VALUE):
+            _CloseHandle(handle)
 
 
 def local(value):
@@ -45,19 +172,17 @@ def inside(path, root):
 
 
 def project_dir(pid):
-    require(re.fullmatch("[a-f0-9]{12}", pid), "invalid_project")
+    require(bool(PROJECT_ID_RE.fullmatch(pid)) and not os.path.isreserved(pid), "invalid_project")
     return inside(PROJECTS_DIR / pid, DATA_DIR)
 
 
 def media_file(value, roots):
     p = Path(value)
     require(p.suffix.lower() in VIDEO and any(p == r or p.is_relative_to(r) for r in roots), "access_denied")
-    p = local(p)
-    require(p.is_file() and p.stat().st_nlink == 1, "unavailable")
-    with p.open("rb") as f:
+    with open_verified_readonly(p, roots) as f:
         header = f.read(12)
     require(header[4:8] == b"ftyp" or header.startswith(b"\x1aE\xdf\xa3"), "unsupported_container")
-    return p
+    return local(p)
 
 
 def video(p, roots):
@@ -69,8 +194,8 @@ def load(p, name, default=None):
     f = local(project_dir(p["id"]) / name)
     if not f.is_file() and default is not None:
         return default
-    require(f.is_file() and f.stat().st_nlink == 1, "unavailable")
-    return json.loads(f.read_text(encoding="utf-8"))
+    with open_verified_readonly(f, [project_dir(p["id"])]) as fh:
+        return json.loads(fh.read().decode("utf-8"))
 
 
 def pick(obj, keys):
@@ -148,14 +273,17 @@ def frames(path, times, sheet=False):
     try:
         until = time.monotonic() + 23
         images = []
-        for t in times:
-            raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
-                "-threads", "2", "-ss", f"{t:.4f}", "-i", str(path), "-frames:v", "1",
-                "-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2",
-                "-f", "image2pipe", "-vcodec", "mjpeg", "-"], timeout=max(.1, until-time.monotonic()),
-                creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL)
-            require(raw, "frame_unavailable")
-            images.append(Image.open(io.BytesIO(raw)).convert("RGB"))
+        # Hold a verified read-shared handle (FILE_SHARE_READ only) during decode to
+        # prevent concurrent rename/delete/write swaps while ffmpeg reads the file.
+        with open_verified_readonly(Path(path)):
+            for t in times:
+                raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                    "-threads", "2", "-ss", f"{t:.4f}", "-i", str(path), "-frames:v", "1",
+                    "-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2",
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-"], timeout=max(.1, until-time.monotonic()),
+                    creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL)
+                require(raw, "frame_unavailable")
+                images.append(Image.open(io.BytesIO(raw)).convert("RGB"))
         if sheet:
             grid = Image.new("RGB", (480*min(3, len(times)), 292*((len(times)+2)//3)))
             draw = ImageDraw.Draw(grid)

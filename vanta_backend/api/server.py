@@ -386,6 +386,11 @@ async def _lifespan(_app: FastAPI):
         bridge.publish(runtime.port, runtime.key)
         idle = asyncio.create_task(runtime.idle())
     recoverable = store.mark_interrupted_on_startup()
+    try:
+        from ..native.queue import cleanup_orphaned_temp_files
+        cleanup_orphaned_temp_files(store)
+    except Exception:
+        pass
     for j in recoverable:
         if j["status"] == "queued":
             if j["kind"].startswith("mcp:"):

@@ -1,4 +1,4 @@
-﻿# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.0 Personal
+﻿# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.2.0
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -14,7 +14,9 @@ if (-not (Test-Path $Csc)) {
 }
 
 Write-Host "[1/5] Generating custom Obsidian-Platinum VANTA icon..." -ForegroundColor Cyan
-python (Join-Path $Root "scripts\make_icon.py")
+$VenvPy = Join-Path $Root ".venv\Scripts\python.exe"
+$PyExe = if (Test-Path $VenvPy) { $VenvPy } else { "python" }
+& $PyExe (Join-Path $Root "scripts\make_icon.py")
 if ($LASTEXITCODE -ne 0) { throw "Icon generation failed" }
 
 Write-Host "[2/5] Preparing Portable directory..." -ForegroundColor Cyan

@@ -1,9 +1,11 @@
 """Backend adapter shared by every stdio client. Desktop owns all grants."""
 import hashlib
+import hmac
 import json
 import math
 from pathlib import Path
 import re
+import secrets
 import threading
 import time
 
@@ -15,15 +17,52 @@ from .contract import Model, TOOLS, ROLES, Fault, require
 from .queue import Queue, status
 from ..config import DATA_DIR, APP_VERSION, TEMPLATES_PATH, PROFILE_PATH
 from ..core.jobs import _connect
+from ..core.secrets import _dpapi_encrypt, _dpapi_decrypt
 from ..video.layouts import LAYOUT_BY_ID
 
 POLICY = DATA_DIR / "agents.json"
+CLIENT_TOKENS_PATH = DATA_DIR / "client_tokens.dpapi"
+KNOWN_CLIENTS = ("codex", "antigravity")
+
+
+class ClientPolicy(Model):
+    enabled: bool = False
+    permissions: list[str] = Field(default_factory=lambda: ["Read"], max_length=6)
 
 
 class Policy(Model):
     enabled: bool = False
     permissions: list[str] = Field(default_factory=lambda: ["Read"], max_length=6)
+    clients: dict[str, ClientPolicy] | None = None
     sources: list[str] = Field(default_factory=list, max_length=32)
+
+
+def _load_or_init_client_tokens(path: Path) -> dict[str, str]:
+    """Load or generate per-client 256-bit cryptographic tokens stored under Windows DPAPI."""
+    tokens: dict[str, str] = {}
+    try:
+        if path.is_file():
+            raw = _dpapi_decrypt(media.local(path).read_bytes())
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                for cid in KNOWN_CLIENTS:
+                    val = data.get(cid)
+                    if isinstance(val, str) and len(val) >= 32:
+                        tokens[cid] = val
+    except Exception:
+        tokens = {}
+    changed = False
+    for cid in KNOWN_CLIENTS:
+        if cid not in tokens:
+            tokens[cid] = secrets.token_hex(32)
+            changed = True
+    if changed:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic(path, _dpapi_encrypt(json.dumps(tokens).encode("utf-8")))
+        except Exception:
+            pass
+    return tokens
 
 
 def clean(data):
@@ -53,15 +92,51 @@ class Service:
             self.policy = Policy.model_validate_json(media.local(POLICY).read_bytes())
         except (ValueError, Fault, OSError):
             pass
+        self.client_tokens = _load_or_init_client_tokens(CLIENT_TOKENS_PATH)
         self.queue = Queue(self)
         with _connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS native_history (ts REAL, session TEXT, tool TEXT, outcome TEXT)")
+
+    def _effective_clients(self) -> dict[str, ClientPolicy]:
+        if self.policy.clients is not None:
+            out = {}
+            for cid in KNOWN_CLIENTS:
+                out[cid] = self.policy.clients.get(cid, ClientPolicy())
+            return out
+        # Legacy single-policy compatibility when clients map has not been customized yet.
+        return {
+            cid: ClientPolicy(enabled=self.policy.enabled, permissions=list(self.policy.permissions))
+            for cid in KNOWN_CLIENTS
+        }
+
+    def authenticate_client(self, msg: dict) -> str | None:
+        """Identify local client strictly by cryptographic per-client token.
+        Never trusts plain client names supplied by the caller.
+        """
+        token = msg.get("client_token")
+        if not isinstance(token, str) or not token:
+            return None
+        for cid, expected in self.client_tokens.items():
+            if hmac.compare_digest(token, expected):
+                return cid
+        return "invalid"
+
+    def rotate_client_token(self, client_id: str) -> str:
+        require(client_id in KNOWN_CLIENTS, "invalid_client")
+        with self.guard:
+            self.client_tokens[client_id] = secrets.token_hex(32)
+            atomic(CLIENT_TOKENS_PATH, _dpapi_encrypt(json.dumps(self.client_tokens).encode("utf-8")))
+            return self.client_tokens[client_id]
 
     def roots(self):
         return [Path(p) for p in self.policy.sources]
 
     def configure(self, policy):
         require(set(policy.permissions) <= set(ROLES))
+        if policy.clients is not None:
+            require(set(policy.clients.keys()) <= set(KNOWN_CLIENTS), "invalid_client")
+            for cp in policy.clients.values():
+                require(set(cp.permissions) <= set(ROLES))
         for value in policy.sources:
             p = media.local(value)
             require(p != Path(p.anchor) and (p.is_dir() or p.is_file() and p.suffix.lower() in media.VIDEO))
@@ -69,15 +144,30 @@ class Service:
             atomic(POLICY, policy.model_dump_json().encode())
             self.policy = policy
 
-    def allowed(self, name):
+    def allowed(self, name, client_id: str | None = None):
         role = TOOLS[name][1]
-        grants = self.policy.permissions
-        return (self.policy.enabled and "Read" in grants and role in grants
+        if not self.policy.enabled:
+            return False
+        if client_id == "invalid":
+            return False
+        if self.policy.clients is not None:
+            # When per-client permissions are configured, a verified client token is mandatory.
+            if client_id not in KNOWN_CLIENTS:
+                return False
+            cp = self.policy.clients.get(client_id)
+            if not cp or not cp.enabled:
+                return False
+            grants = cp.permissions
+        else:
+            grants = self.policy.permissions
+        return ("Read" in grants and role in grants
                 and (name not in ("batch_render", "render_clip") or "Render" in grants)
                 and (name != "save_template" or "Edit" in grants))
 
-    def authorize(self, name):
-        require(self.allowed(name), "permission_denied", "Change permissions locally in VANTA settings")
+    def authorize(self, name, client_id: str | None = None):
+        if client_id == "invalid" or (self.policy.clients is not None and client_id not in KNOWN_CLIENTS):
+            require(False, "client_auth_required", "Configure local client token in VANTA MCP settings")
+        require(self.allowed(name, client_id), "permission_denied", "Change permissions locally in VANTA settings")
 
     def history(self, a):
         with _connect() as db:
@@ -91,34 +181,48 @@ class Service:
             self.sessions = {k: v for k, v in self.sessions.items() if time.time()-v["last"] < 65}
             return list(self.sessions.values())
 
-    def capabilities(self):
-        return {n: role for n, (_, role, _) in TOOLS.items() if self.allowed(n)}
+    def capabilities(self, client_id: str | None = None):
+        return {n: role for n, (_, role, _) in TOOLS.items() if self.allowed(n, client_id)}
 
     def panel(self):
-        return dict(policy=self.policy.model_dump(), version=APP_VERSION, sessions=self.session_list(),
-                    tools={n: v[1] for n, v in TOOLS.items()}, available=list(self.capabilities()),
-                    history=self.history(dict(limit=16, offset=0))["items"], configs=configs(),
+        pol = self.policy.model_dump()
+        eff_clients = {cid: cp.model_dump() for cid, cp in self._effective_clients().items()}
+        pol["clients"] = eff_clients
+        per_client_avail = {cid: list(self.capabilities(cid)) for cid in KNOWN_CLIENTS}
+        union_avail = sorted({t for tools in per_client_avail.values() for t in tools})
+        return dict(policy=pol, version=APP_VERSION, sessions=self.session_list(),
+                    tools={n: v[1] for n, v in TOOLS.items()}, available=union_avail,
+                    client_available=per_client_avail,
+                    history=self.history(dict(limit=16, offset=0))["items"],
+                    configs=configs(self.client_tokens),
                     jobs=[status(j) for j in self.store.list_jobs()[:12]])
 
     def handle(self, msg):
         sid = msg["session"]
-        label = hashlib.sha256(sid.encode()).hexdigest()[:10]
+        client_id = self.authenticate_client(msg)
+        label = (f"{client_id}:" if client_id in KNOWN_CLIENTS else "") + hashlib.sha256(sid.encode()).hexdigest()[:10]
         with self.guard:
             if msg["op"] == "close":
                 self.sessions.pop(sid, None)
                 return {}
-            self.sessions[sid] = dict(id=label, protocol=msg.get("protocol"), last=time.time())
+            self.sessions[sid] = dict(
+                id=label,
+                client=client_id if client_id in KNOWN_CLIENTS else "unauthenticated",
+                protocol=msg.get("protocol"),
+                last=time.time(),
+            )
         if msg["op"] == "session":
-            return {"tools": list(self.capabilities())}
+            return {"tools": list(self.capabilities(client_id)),
+                    "client": client_id if client_id in KNOWN_CLIENTS else "unauthenticated"}
         name = msg["name"]
         if name not in TOOLS:
             return {"error": {"code": "unknown_tool"}}
         outcome = "ok"
         try:
-            self.authorize(name)
+            self.authorize(name, client_id)
             a = TOOLS[name][0].model_validate(msg["args"]).model_dump()
-            data = self.dispatch(name, a)
-            self.authorize(name)
+            data = self.dispatch(name, a, client_id=client_id)
+            self.authorize(name, client_id)
             images = data.pop("_images", [])
             result = {"data": clean(data)}
             require(len(json.dumps(result, ensure_ascii=False).encode()) <= 450000, "result_too_large",
@@ -140,7 +244,7 @@ class Service:
                 db.execute("INSERT INTO native_history VALUES(?,?,?,?)", (time.time(), label, name, outcome))
                 db.execute("DELETE FROM native_history WHERE rowid <= (SELECT max(rowid)-2000 FROM native_history)")
 
-    def dispatch(self, name, a):
+    def dispatch(self, name, a, client_id: str | None = None):
         api = self.api
         if name in ("list_templates", "apply_template", "save_template"):
             path = media.local(TEMPLATES_PATH)
@@ -151,10 +255,12 @@ class Service:
             media.local(PROFILE_PATH)
         if name in ("get_app_status", "get_server_info"):
             return dict(version=APP_VERSION, transport="stdio", sessions=self.session_list(), free_only=True,
-                        worker_limit=1, backend="online")
+                        worker_limit=1, backend="online",
+                        client=client_id if client_id in KNOWN_CLIENTS else "unauthenticated")
         if name == "list_capabilities":
-            return dict(tools=self.capabilities(), layouts=list(LAYOUT_BY_ID), aspects=list(api.EXPORT_FORMATS),
-                        max_clip_seconds=300, max_frames=9, schema_version=1)
+            return dict(tools=self.capabilities(client_id), layouts=list(LAYOUT_BY_ID), aspects=list(api.EXPORT_FORMATS),
+                        max_clip_seconds=300, max_frames=9, schema_version=1,
+                        client=client_id if client_id in KNOWN_CLIENTS else "unauthenticated")
         if name == "get_resource_usage":
             return api.get_system_status().to_dict()
         if name == "get_operation_history":
@@ -174,9 +280,9 @@ class Service:
                 j = self.store.get_job(a["job_id"])
                 require(j, "not_found")
                 return status(j, name == "get_job_result")
-            return self.queue.control(name, a["job_id"])
+            return self.queue.control(name, a["job_id"], client_id=client_id)
         if "idempotency_key" in a:
-            return self.queue.submit(name, a)
+            return self.queue.submit(name, a, client_id=client_id)
         if name == "compare_renders":
             return {"items": [self.queue.render(rid) for rid in a["render_ids"]]}
         if "render_id" in a:
@@ -213,7 +319,8 @@ class Service:
                         renders=assets,
                         clips=media.page([editing.summary(c) for c in self.store.list_clips(pid)], a))
         if "clip_id" in a or name == "create_clip":
-            with self.locks[int(pid, 16) % len(self.locks)]:
+            lock_idx = hashlib.sha256(pid.encode("utf-8")).digest()[0] % len(self.locks)
+            with self.locks[lock_idx]:
                 c = self.store.get_clip(a["clip_id"]) if "clip_id" in a else None
                 require(name == "create_clip" or c and c["project_id"] == pid, "not_found")
                 result = editing.operate(self.store, p, c, name, a, lambda: media.load(p, "transcript.json", {}))

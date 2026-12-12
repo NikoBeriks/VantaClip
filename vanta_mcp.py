@@ -22,11 +22,15 @@ from vanta_backend.native import bridge
 from vanta_backend.native.contract import TOOLS
 
 SESSION = secrets.token_hex(16)
+# Read and pop the client auth token from environment so child processes never inherit it.
+CLIENT_TOKEN = os.environ.pop("VANTA_MCP_CLIENT_TOKEN", "").strip()
 protocol = None
 
 
 async def request(op, **fields):
     message = dict(op=op, session=SESSION, protocol=protocol, **fields)
+    if CLIENT_TOKEN:
+        message["client_token"] = CLIENT_TOKEN
     try:
         return await asyncio.to_thread(bridge.exchange, message)
     except Exception:

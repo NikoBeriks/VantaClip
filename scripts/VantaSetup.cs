@@ -8,6 +8,14 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: AssemblyTitle("VANTA Clips Setup")]
+[assembly: AssemblyDescription("Установщик VANTA Clips 1.2.0")]
+[assembly: AssemblyCompany("VANTA Personal Studio")]
+[assembly: AssemblyProduct("VANTA Clips 1.2.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
+
 namespace VantaClipsSetup
 {
     public class SetupForm : Form
@@ -22,7 +30,7 @@ namespace VantaClipsSetup
 
         public SetupForm()
         {
-            Text = "Установка VANTA Clips 1.0 Personal";
+            Text = "Установка VANTA Clips 1.2.0";
             Size = new Size(540, 390);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -33,7 +41,7 @@ namespace VantaClipsSetup
 
             var lblTitle = new Label
             {
-                Text = "VANTA CLIPS 1.0 PERSONAL",
+                Text = "VANTA CLIPS 1.2.0",
                 Font = new Font("Segoe UI", 16, FontStyle.Bold),
                 ForeColor = Color.White,
                 Location = new Point(24, 20),
@@ -41,7 +49,7 @@ namespace VantaClipsSetup
             };
             var lblSub = new Label
             {
-                Text = "Персональный ИИ-монтажёр для Twitch, TikTok, Shorts и Reels.\nВаши настройки, профиль и шаблоны сохраняются при обновлении.",
+                Text = "Персональный ИИ-монтажёр и Native MCP для Twitch, TikTok, Shorts и Reels.\nВаши данные сохраняются; создаётся изолированное Python-окружение (.venv).",
                 ForeColor = Color.FromArgb(156, 168, 188),
                 Location = new Point(24, 56),
                 Size = new Size(480, 42)
@@ -103,20 +111,109 @@ namespace VantaClipsSetup
             dynamic sc = shell.CreateShortcut(lnkPath);
             sc.TargetPath = targetPath;
             sc.WorkingDirectory = workDir;
-            sc.Description = "VANTA Clips 1.0 Personal — AI Auto-Clipper";
+            sc.Description = "VANTA Clips 1.2.0 — AI Auto-Clipper & Native MCP";
             if (File.Exists(iconPath)) sc.IconLocation = iconPath;
             sc.Save();
         }
 
-        public static void PerformInstall(string installDir, bool desktopShortcut, bool startMenuShortcut, Action<int, string> onProgress)
+        static string FindSystemPython()
         {
-            onProgress(10, "Подготовка каталога установки...");
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string[] dirs = new string[]
+            {
+                Path.Combine(localApp, @"Programs\Python\Python314"),
+                Path.Combine(localApp, @"Programs\Python\Python313"),
+                Path.Combine(localApp, @"Programs\Python\Python312"),
+                Path.Combine(localApp, @"Programs\Python\Python311"),
+            };
+            foreach (var d in dirs)
+            {
+                string py = Path.Combine(d, "python.exe");
+                if (File.Exists(py)) return py;
+            }
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var rawDir in pathEnv.Split(';'))
+            {
+                try
+                {
+                    string dir = (rawDir ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(dir) || dir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    string py = Path.Combine(dir, "python.exe");
+                    if (File.Exists(py)) return py;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        static bool RunProcess(string exe, string args, string logPath)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(logPath));
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                if (p == null) return false;
+                string stdout = p.StandardOutput.ReadToEnd();
+                string stderr = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                File.AppendAllText(logPath, ">>> " + exe + " " + args + "\r\n" + stdout + "\r\n" + stderr + "\r\n");
+                return p.ExitCode == 0;
+            }
+        }
+
+        static void SetupIsolatedVenv(string installDir, Action<int, string> onProgress)
+        {
+            string venvDir = Path.Combine(installDir, ".venv");
+            string venvPy = Path.Combine(venvDir, "Scripts", "python.exe");
+            string reqPath = Path.Combine(installDir, "requirements.txt");
+            string logPath = Path.Combine(installDir, "data", "logs", "installer_venv.log");
+
+            if (!File.Exists(venvPy))
+            {
+                string sysPy = FindSystemPython();
+                if (string.IsNullOrEmpty(sysPy))
+                {
+                    throw new Exception("Не найден Python 3.11+ на этом ПК. Установите Python с python.org и повторите установку.");
+                }
+                onProgress(68, "Создание изолированного окружения (.venv)...");
+                if (!RunProcess(sysPy, "-m venv \"" + venvDir + "\"", logPath))
+                {
+                    throw new Exception("Не удалось создать .venv. См. лог: " + logPath);
+                }
+            }
+
+            onProgress(74, "Установка зависимостей (включая MCP SDK 2.3.0) в .venv...");
+            if (File.Exists(reqPath))
+            {
+                if (!RunProcess(venvPy, "-E -m pip install --disable-pip-version-check -r \"" + reqPath + "\"", logPath))
+                {
+                    throw new Exception("Не удалось установить зависимости в .venv. См. лог: " + logPath);
+                }
+            }
+
+            if (!RunProcess(venvPy, "-E -c \"import importlib.metadata as m, fastapi, uvicorn, mcp_types; from mcp.server import Server; assert m.version('mcp') == '2.3.0'\"", logPath))
+            {
+                throw new Exception("Проверка изолированного окружения (.venv, mcp==2.3.0) не пройдена. См. лог: " + logPath);
+            }
+        }
+
+        public static void PerformInstall(string installDir, bool desktopShortcut, bool startMenuShortcut, bool registerUninstall, Action<int, string> onProgress)
+        {
+            onProgress(8, "Подготовка каталога установки...");
             Directory.CreateDirectory(installDir);
 
             string tempZip = Path.Combine(Path.GetTempPath(), "vanta_payload_" + Guid.NewGuid().ToString("N") + ".zip");
             try
             {
-                onProgress(25, "Распаковка файлов VANTA Clips...");
+                onProgress(18, "Распаковка файлов VANTA Clips 1.2.0...");
                 using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("vanta_payload.zip"))
                 {
                     if (stream == null) throw new Exception("Встроенный архив приложения не найден.");
@@ -142,10 +239,13 @@ namespace VantaClipsSetup
                         entry.ExtractToFile(dest, true);
                         if (i % 15 == 0)
                         {
-                            onProgress(25 + (int)(50.0 * i / total), "Копирование: " + entry.Name);
+                            onProgress(18 + (int)(45.0 * i / total), "Копирование: " + entry.Name);
                         }
                     }
                 }
+
+                // Provision isolated .venv with MCP SDK 2.3.0 without touching global Python
+                SetupIsolatedVenv(installDir, onProgress);
 
                 string exePath = Path.Combine(installDir, "VANTA-Clips.exe");
                 string icoPath = Path.Combine(installDir, "vanta_icon.ico");
@@ -153,7 +253,7 @@ namespace VantaClipsSetup
                 string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "VANTA Clips.lnk");
                 string smLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "VANTA Clips.lnk");
 
-                onProgress(80, "Создание ярлыков Windows...");
+                onProgress(86, "Создание ярлыков Windows...");
                 if (desktopShortcut)
                 {
                     CreateShortcut(deskLnk, exePath, installDir, icoPath);
@@ -163,37 +263,42 @@ namespace VantaClipsSetup
                     CreateShortcut(smLnk, exePath, installDir, icoPath);
                 }
 
-                onProgress(90, "Регистрация программы и деинсталлятора...");
+                onProgress(92, "Регистрация программы и деинсталлятора...");
                 File.WriteAllText(uninstallBat,
                     "@echo off\r\n" +
                     "chcp 65001 >nul\r\n" +
-                    "echo Removing VANTA Clips...\r\n" +
+                    "echo Removing VANTA Clips 1.2.0...\r\n" +
                     "taskkill /F /IM VANTA-Clips.exe >nul 2>&1\r\n" +
                     "del /f /q \"" + deskLnk + "\" 2>nul\r\n" +
                     "del /f /q \"" + smLnk + "\" 2>nul\r\n" +
                     "reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VANTAClips\" /f 2>nul\r\n" +
                     "rmdir /s /q \"" + Path.Combine(installDir, "vanta_backend") + "\" 2>nul\r\n" +
                     "rmdir /s /q \"" + Path.Combine(installDir, "frontend") + "\" 2>nul\r\n" +
+                    "rmdir /s /q \"" + Path.Combine(installDir, ".venv") + "\" 2>nul\r\n" +
                     "del /f /q \"" + Path.Combine(installDir, "VANTA-Clips.exe") + "\" 2>nul\r\n" +
                     "del /f /q \"" + Path.Combine(installDir, "vanta.py") + "\" 2>nul\r\n" +
+                    "del /f /q \"" + Path.Combine(installDir, "vanta_mcp.py") + "\" 2>nul\r\n" +
                     "del /f /q \"" + Path.Combine(installDir, "requirements.txt") + "\" 2>nul\r\n" +
                     "del /f /q \"" + Path.Combine(installDir, "vanta_icon.ico") + "\" 2>nul\r\n" +
                     "echo Done. Your personal data in %LOCALAPPDATA%\\VANTA Clips\\data was preserved.\r\n" +
                     "if /I not \"%~1\"==\"/S\" pause\r\n" +
                     "(goto) 2>nul & del /f /q \"%~f0\" & rmdir \"" + installDir + "\" 2>nul\r\n");
 
-                using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VANTAClips"))
+                if (registerUninstall)
                 {
-                    key.SetValue("DisplayName", "VANTA Clips 1.0 Personal");
-                    key.SetValue("DisplayVersion", "1.0.0");
-                    key.SetValue("Publisher", "VANTA Personal Studio");
-                    key.SetValue("InstallLocation", installDir);
-                    key.SetValue("DisplayIcon", exePath);
-                    key.SetValue("UninstallString", "\"" + uninstallBat + "\"");
-                    key.SetValue("NoModify", 1);
-                    key.SetValue("NoRepair", 1);
+                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VANTAClips"))
+                    {
+                        key.SetValue("DisplayName", "VANTA Clips 1.2.0");
+                        key.SetValue("DisplayVersion", "1.2.0");
+                        key.SetValue("Publisher", "VANTA Personal Studio");
+                        key.SetValue("InstallLocation", installDir);
+                        key.SetValue("DisplayIcon", exePath);
+                        key.SetValue("UninstallString", "\"" + uninstallBat + "\"");
+                        key.SetValue("NoModify", 1);
+                        key.SetValue("NoRepair", 1);
+                    }
                 }
-                onProgress(100, "Установка успешно завершена!");
+                onProgress(100, "Установка VANTA Clips 1.2.0 успешно завершена!");
             }
             finally
             {
@@ -209,7 +314,7 @@ namespace VantaClipsSetup
             bool sm = chkStartMenu.Checked;
             try
             {
-                await Task.Run(() => PerformInstall(dir, desk, sm, (pct, msg) =>
+                await Task.Run(() => PerformInstall(dir, desk, sm, true, (pct, msg) =>
                 {
                     if (!silent)
                     {
@@ -218,7 +323,7 @@ namespace VantaClipsSetup
                 }));
                 if (!silent)
                 {
-                    MessageBox.Show("VANTA Clips 1.0 Personal успешно установлен!", "Установка завершена", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("VANTA Clips 1.2.0 успешно установлен!", "Установка завершена", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     if (chkLaunch.Checked)
                     {
                         Process.Start(Path.Combine(dir, "VANTA-Clips.exe"));
@@ -230,7 +335,7 @@ namespace VantaClipsSetup
             {
                 if (!silent)
                 {
-                    MessageBox.Show("Ошибка установки:\n" + ex.Message, "VANTA Clips Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Ошибка установки:\n" + ex.Message, "VANTA Clips 1.2.0 Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     btnInstall.Enabled = true;
                 }
             }
@@ -241,8 +346,16 @@ namespace VantaClipsSetup
         {
             if (args.Length > 0 && args[0].Equals("/S", StringComparison.OrdinalIgnoreCase))
             {
-                string dir = args.Length > 1 ? args[1] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips");
-                PerformInstall(dir, true, true, (p, m) => { });
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips");
+                bool shortcuts = true;
+                bool register = true;
+                for (int i = 1; i < args.Length; i++)
+                {
+                    if (args[i].Equals("/NOSHORTCUTS", StringComparison.OrdinalIgnoreCase)) shortcuts = false;
+                    else if (args[i].Equals("/NOREG", StringComparison.OrdinalIgnoreCase)) register = false;
+                    else dir = args[i];
+                }
+                PerformInstall(dir, shortcuts, shortcuts, register, (p, m) => { });
                 return 0;
             }
             Application.EnableVisualStyles();

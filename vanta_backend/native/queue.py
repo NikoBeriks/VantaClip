@@ -6,8 +6,8 @@ import threading
 import time
 from uuid import uuid4
 
-from ..config import EXPORTS_DIR, SFX_DIR, PROFILE_PATH
-from ..core.jobs import _connect
+from ..config import DATA_DIR, EXPORTS_DIR, PROJECTS_DIR, SFX_DIR, PROFILE_PATH
+from ..core.jobs import JobCancelledError, _connect
 from ..video.subtitles import verify_audio_subtitle_sync
 from ..video.visual_qc import run_visual_qc_v2
 from ..video.renderer import ASPECT_DIMENSIONS
@@ -16,8 +16,111 @@ from .bridge import atomic
 from .contract import require, Fault, TOOLS
 
 ACTIVE = ("queued", "running", "paused", "interrupted")
+CANCELLABLE_RUNNING_STAGES = ("starting", "importing", "transcribing", "analyzing", "rendering", "batch")
 RENDERS = ("batch_render", "render_clip", "render_preview")
 INSPECT = ("run_visual_qc", "verify_subtitle_sync")
+
+
+def cleanup_orphaned_temp_files(store=None) -> dict[str, int]:
+    """Safely remove orphaned temporary files left behind by an unclean crash.
+    Never deletes active jobs, source videos, finished clips, model cache, or user data.
+    """
+    removed_files = 0
+    removed_dirs = 0
+    reclaimed_bytes = 0
+
+    def _safe_unlink(p):
+        nonlocal removed_files, reclaimed_bytes
+        try:
+            if p.is_file() and not p.is_symlink():
+                reclaimed_bytes += p.stat().st_size
+                p.unlink()
+                removed_files += 1
+        except OSError:
+            pass
+
+    def _safe_rmtree(d):
+        nonlocal removed_dirs, reclaimed_bytes
+        try:
+            if d.is_dir() and not d.is_symlink():
+                for child in d.rglob("*"):
+                    if child.is_file():
+                        try:
+                            reclaimed_bytes += child.stat().st_size
+                        except OSError:
+                            pass
+                shutil.rmtree(d, ignore_errors=True)
+                removed_dirs += 1
+        except OSError:
+            pass
+
+    # 1. Orphaned atomic write *.tmp files directly inside DATA_DIR
+    if DATA_DIR.is_dir():
+        for entry in DATA_DIR.iterdir():
+            if entry.is_file() and entry.name.endswith(".tmp"):
+                _safe_unlink(entry)
+
+    # 2. Orphaned *.tmp and incomplete audio_16k.tmp.wav inside project folders
+    #    (Never touches source.mp4, audio_16k.wav, transcript.json, transcript_chunks/, chat.json, etc.)
+    if PROJECTS_DIR.is_dir():
+        for proj_dir in PROJECTS_DIR.iterdir():
+            if not proj_dir.is_dir():
+                continue
+            for entry in proj_dir.iterdir():
+                if entry.is_file() and (entry.name.endswith(".tmp") or entry.name.endswith(".tmp.wav")):
+                    _safe_unlink(entry)
+
+    # 3. Orphaned render temp files & uncommitted native render directories
+    committed_renders: set[str] = set()
+    active_render_ids: set[str] = set()
+    try:
+        with _connect() as db:
+            row_check = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='native_renders'"
+            ).fetchone()
+            if row_check:
+                committed_renders = {r[0] for r in db.execute("SELECT id FROM native_renders").fetchall()}
+            for r in db.execute(
+                "SELECT checkpoint_json FROM jobs WHERE status IN ('queued','running','paused','interrupted')"
+            ).fetchall():
+                try:
+                    cp = json.loads(r[0] or "{}")
+                    for item in (cp.get("result") or {}).get("renders") or []:
+                        if item.get("render_id"):
+                            active_render_ids.add(str(item["render_id"]))
+                except Exception:
+                    pass
+    except Exception:
+        # If DB cannot be read, do not touch EXPORTS_DIR/native at all.
+        return {"removed_files": removed_files, "removed_dirs": removed_dirs, "reclaimed_bytes": reclaimed_bytes}
+
+    if EXPORTS_DIR.is_dir():
+        for entry in EXPORTS_DIR.iterdir():
+            if entry.is_file() and (entry.name.endswith(".tmp") or entry.name.endswith(".tmp.mp4")):
+                _safe_unlink(entry)
+            elif entry.is_dir() and entry.name.startswith(".work_"):
+                _safe_rmtree(entry)
+
+        native_dir = EXPORTS_DIR / "native"
+        if native_dir.is_dir():
+            for entry in native_dir.iterdir():
+                if not entry.is_dir():
+                    if entry.is_file() and entry.name.endswith(".tmp"):
+                        _safe_unlink(entry)
+                    continue
+                rid = entry.name
+                if rid not in committed_renders and rid not in active_render_ids:
+                    # Uncommitted partial render left from a crash — safe to remove
+                    _safe_rmtree(entry)
+                else:
+                    # Committed render: only clean scratch .work_* and *.tmp.mp4 inside it
+                    for sub in entry.iterdir():
+                        if sub.is_dir() and sub.name.startswith(".work_"):
+                            _safe_rmtree(sub)
+                        elif sub.is_file() and (sub.name.endswith(".tmp") or sub.name.endswith(".tmp.mp4")):
+                            _safe_unlink(sub)
+
+    return {"removed_files": removed_files, "removed_dirs": removed_dirs, "reclaimed_bytes": reclaimed_bytes}
 
 
 def status(job, result=False):
@@ -40,6 +143,7 @@ class Queue:
         self.api = service.api
         self.store = self.api.store
         self.lock = threading.RLock()
+        self.cancel_events: dict[str, threading.Event] = {}
         with _connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS native_keys (
@@ -78,7 +182,7 @@ class Queue:
         require(len({c["project_id"] for c in clips}) == 1 and len({c["id"] for c in clips}) == len(clips))
         return clips
 
-    def submit(self, name, args):
+    def submit(self, name, args, client_id=None):
         a = dict(args)
         key = a.pop("idempotency_key")
         digest = hashlib.sha256(json.dumps([name, a], sort_keys=True).encode()).hexdigest()
@@ -96,6 +200,8 @@ class Queue:
             pid = a.get("project_id")
             now = time.time()
             cp = {"args": a}
+            if client_id is not None:
+                cp["client_id"] = client_id
             if name in RENDERS:
                 pid = self.check_targets(a, db)[0]["project_id"]
             elif name in INSPECT:
@@ -134,14 +240,15 @@ class Queue:
         self.api._EXECUTOR.submit(self.run, jid)
         return dict(job_id=jid, project_id=pid, reused=False)
 
-    def control(self, action, jid):
+    def control(self, action, jid, client_id=None):
         with self.lock:
             j = self.store.get_job(jid)
             require(j and j["kind"].startswith("mcp:"), "desktop_job", "Use desktop controls")
             s = j["status"]
             if action == "resume_job":
                 require(s in ("paused", "interrupted", "failed"), "invalid_state")
-                self.service.authorize(j["kind"][4:])
+                eff_client = client_id if client_id is not None else j["checkpoint"].get("client_id")
+                self.service.authorize(j["kind"][4:], eff_client)
                 with _connect() as db:
                     require(not db.execute("""SELECT id FROM jobs WHERE project_id=? AND id<>?
                         AND status IN ('queued','running')""", (j["project_id"], jid)).fetchone(), "project_busy")
@@ -153,8 +260,13 @@ class Queue:
             elif action == "cancel_job":
                 require(s in ACTIVE, "invalid_state")
                 if s == "running":
-                    require(j["stage"] in ("transcribing", "batch"), "cancel_unsupported",
-                            "This engine stage must finish")
+                    if j["stage"] == "cancelling":
+                        return status(j)
+                    require(j["stage"] in CANCELLABLE_RUNNING_STAGES, "cancel_unsupported",
+                            "This finalizing stage cannot be safely cancelled")
+                    ev = self.cancel_events.get(jid)
+                    if ev is not None:
+                        ev.set()
                     self.store.update_job(jid, stage="cancelling")
                 else:
                     self.store.update_job(jid, status="cancelled")
@@ -163,22 +275,25 @@ class Queue:
             return status(self.store.get_job(jid))
 
     def run(self, jid):
+        cancel_event = threading.Event()
         with self.lock:
             j = self.store.get_job(jid)
             if j["status"] != "queued":
                 return
+            self.cancel_events[jid] = cancel_event
             self.store.update_job(jid, status="running", stage="starting")
         name, pid, cp = j["kind"][4:], j["project_id"], j["checkpoint"]
         a = cp["args"]
+        job_client = cp.get("client_id")
 
         def step(stage, progress):
             with self.lock:
-                require(self.store.get_job(jid)["stage"] != "cancelling", "cancelled")
-                self.service.authorize(name)
+                require(not cancel_event.is_set() and self.store.get_job(jid)["stage"] != "cancelling", "cancelled")
+                self.service.authorize(name, job_client)
                 self.store.update_job(jid, stage=stage, progress=round(progress, 4), checkpoint=cp)
 
         try:
-            self.service.authorize(name)
+            self.service.authorize(name, job_client)
             TOOLS[name][0].model_validate(dict(a, idempotency_key="stored"))
             hw = self.api.get_system_status()
             require(hw.ram_available_gb >= 2, "low_ram")
@@ -198,20 +313,26 @@ class Queue:
                     if i < len(result["renders"]):
                         continue
                     step("batch" if i+1 < len(clips) else "rendering", i/len(clips))
-                    self.export(p, c, a, name == "render_preview", cp, jid)
+                    self.export(p, c, a, name == "render_preview", cp, jid, cancel_event=cancel_event)
                 step("finalizing", .99)
             elif name == "analyze_stream":
-                result = self.analyze(p, step)
+                result = self.analyze(p, step, cancel_event=cancel_event)
             else:
-                result = self.ingest(p, a, step)
+                result = self.ingest(p, a, step, cancel_event=cancel_event)
             cp["result"] = result
             self.store.update_job(jid, status="completed", stage="done", progress=1., checkpoint=cp)
+        except JobCancelledError:
+            self.store.update_job(jid, status="cancelled", stage="cancelled", error="cancelled")
         except Exception as exc:
             code = exc.code if isinstance(exc, Fault) else "engine_error"
             self.store.update_job(jid, status="cancelled" if code == "cancelled" else "failed",
+                                  stage="cancelled" if code == "cancelled" else j.get("stage", "failed"),
                                   error=code)
+        finally:
+            with self.lock:
+                self.cancel_events.pop(jid, None)
 
-    def ingest(self, p, a, step):
+    def ingest(self, p, a, step, cancel_event=None):
         pid = p["id"]
         if p["video_path"]:
             return {"project_id": pid}
@@ -224,14 +345,16 @@ class Queue:
         source = str(media.media_file(a["path"], self.service.roots())) if "path" in a else a["url"]
         require("path" in a or media.VOD.fullmatch(source), "unsupported_vod")
         step("importing", .01)
-        ing = self.api.ingest_source(pid, source, progress_cb=lambda v, _: step("importing", v*.98))
+        ing = self.api.ingest_source(
+            pid, source, progress_cb=lambda v, _: step("importing", v*.98), cancel_event=cancel_event
+        )
         media.media_file(ing["video_path"], [folder, *self.service.roots()])
         atomic(folder / "chapters.json", json.dumps(ing.get("chapters", [])).encode())
         self.store.update_project(pid, **media.pick(ing, "title platform video_path audio_path chat_path game_hint"),
                                   duration=ing["media_info"]["duration"])
         return dict(project_id=pid, media=ing["media_info"])
 
-    def analyze(self, p, step):
+    def analyze(self, p, step, cancel_event=None):
         folder = media.project_dir(p["id"])
         video = media.video(p, self.service.roots())
         audio = media.local(folder / "audio_16k.wav")
@@ -245,7 +368,8 @@ class Queue:
         step("transcribing", .05)
         tr = self.api.transcribe_audio_chunked(audio, folder, preferred_model=cfg["whisper_model"],
             language=cfg["whisper_language"], use_cuda=cfg["use_cuda"],
-            progress_cb=lambda v, _: step("transcribing", .05 + v*.6))
+            progress_cb=lambda v, _: step("transcribing", .05 + v*.6),
+            cancel_event=cancel_event)
         step("analyzing", .7)
         prof = self.api.load_profile()
         events = []
@@ -255,7 +379,8 @@ class Queue:
             llm_cfg=None, free_only=True, video_path=video, event_sink=events,
             min_clip_sec=float(prof.get("target_clip_min_sec", 18)),
             max_clip_sec=float(prof.get("target_clip_max_sec", 50)),
-            auto_count=bool(prof.get("auto_clip_count", True)), preference_weights=self.store.get_preference_weights())
+            auto_count=bool(prof.get("auto_clip_count", True)), preference_weights=self.store.get_preference_weights(),
+            cancel_event=cancel_event)
         step("saving", .97)
         for filename, rows in (("timeline_events", events), ("heatmap", analysis["heatmap"]),
                                ("analysis_stages", analysis.get("stages", []))):
@@ -264,7 +389,7 @@ class Queue:
                                   moments_json=json.dumps(analysis["moments"]))
         return dict(project_id=p["id"], count=len(analysis["moments"]), engine=analysis["engine_version"])
 
-    def export(self, p, c, a, preview, cp, jid):
+    def export(self, p, c, a, preview, cp, jid, cancel_event=None):
         plan = editing.validate(editing.read_plan(c), p["duration"])
         if preview:
             editing.trim(plan, a["start"], min(a["start"]+a["seconds"], editing.duration(plan["segments"])))
@@ -278,11 +403,19 @@ class Queue:
         folder = self.folder(rid)
         folder.mkdir(parents=True, exist_ok=False)
         out = folder / "clip.mp4"
-        meta = self.api.render_clip(video, out_mp4=out, use_nvenc=True, game_hint=p["game_hint"] or "auto", **opts)
-        require(out.is_file() and out.stat().st_size, "render_failed")
-        caption = folder / ".work_clip" / "captions.ass"
-        if caption.is_file():
-            shutil.copyfile(caption, folder / "clip.ass")
+        try:
+            meta = self.api.render_clip(
+                video, out_mp4=out, use_nvenc=True, game_hint=p["game_hint"] or "auto",
+                cancel_event=cancel_event, **opts
+            )
+            require(out.is_file() and out.stat().st_size, "render_failed")
+            caption = folder / ".work_clip" / "captions.ass"
+            if caption.is_file():
+                shutil.copyfile(caption, folder / "clip.ass")
+        except BaseException:
+            # Remove unfinished/partial render folder so no corrupted export remains
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
         meta.pop("export_path", None)
         meta["planned_duration"] = editing.duration(plan["segments"])
         meta["output_start"] = a.get("start", 0)

@@ -2,20 +2,27 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("VANTA Clips")]
+[assembly: AssemblyDescription("VANTA Clips 1.2.0 — Obsidian AI Studio & Native MCP")]
+[assembly: AssemblyCompany("VANTA Personal Studio")]
+[assembly: AssemblyProduct("VANTA Clips")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 namespace VantaClipsLauncher
 {
     static class Program
     {
-        static string FindPythonPair(string appDir, out string pythonConsoleExe)
+        static string FindSystemPython()
         {
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string[] dirs = new string[]
             {
-                Path.Combine(appDir, "python"),
-                Path.Combine(appDir, ".venv", "Scripts"),
                 Path.Combine(localApp, @"Programs\Python\Python314"),
                 Path.Combine(localApp, @"Programs\Python\Python313"),
                 Path.Combine(localApp, @"Programs\Python\Python312"),
@@ -23,10 +30,8 @@ namespace VantaClipsLauncher
             };
             foreach (var d in dirs)
             {
-                string pw = Path.Combine(d, "pythonw.exe");
                 string py = Path.Combine(d, "python.exe");
-                if (File.Exists(pw) && File.Exists(py)) { pythonConsoleExe = py; return pw; }
-                if (File.Exists(py)) { pythonConsoleExe = py; return py; }
+                if (File.Exists(py)) return py;
             }
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (var rawDir in pathEnv.Split(';'))
@@ -35,15 +40,61 @@ namespace VantaClipsLauncher
                 {
                     string dir = (rawDir ?? "").Trim();
                     if (string.IsNullOrWhiteSpace(dir) || dir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                    string pw = Path.Combine(dir, "pythonw.exe");
                     string py = Path.Combine(dir, "python.exe");
-                    if (File.Exists(pw) && File.Exists(py)) { pythonConsoleExe = py; return pw; }
-                    if (File.Exists(py)) { pythonConsoleExe = py; return py; }
+                    if (File.Exists(py)) return py;
                 }
                 catch { }
             }
+            return null;
+        }
+
+        static string FindPythonPair(string appDir, out string pythonConsoleExe)
+        {
+            string[] dirs = new string[]
+            {
+                Path.Combine(appDir, ".venv", "Scripts"),
+                Path.Combine(appDir, "python"),
+            };
+            foreach (var d in dirs)
+            {
+                string pw = Path.Combine(d, "pythonw.exe");
+                string py = Path.Combine(d, "python.exe");
+                if (File.Exists(pw) && File.Exists(py)) { pythonConsoleExe = py; return pw; }
+                if (File.Exists(py)) { pythonConsoleExe = py; return py; }
+            }
             pythonConsoleExe = null;
             return null;
+        }
+
+        static bool RunCmd(string exe, string args, string logPath)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(logPath));
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    string stderr = p.StandardError.ReadToEnd();
+                    p.WaitForExit();
+                    File.AppendAllText(logPath, ">>> " + exe + " " + args + "\r\n" + stdout + "\r\n" + stderr + "\r\n");
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                try { File.AppendAllText(logPath, "EXCEPTION: " + ex + "\r\n"); } catch { }
+                return false;
+            }
         }
 
         static bool CheckDependencies(string pyConsole)
@@ -53,7 +104,7 @@ namespace VantaClipsLauncher
                 var psi = new ProcessStartInfo
                 {
                     FileName = pyConsole,
-                    Arguments = "-c \"import fastapi, uvicorn, httpx, PIL, python_multipart; from mcp.server import MCPServer\"",
+                    Arguments = "-E -c \"import importlib.metadata as m, fastapi, uvicorn, httpx, PIL, python_multipart, mcp_types; from mcp.server import Server; assert m.version('mcp') == '2.3.0'\"",
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
@@ -67,31 +118,33 @@ namespace VantaClipsLauncher
             catch { return false; }
         }
 
-        static bool InstallDependencies(string pyConsole, string reqPath, string logPath)
+        static bool EnsureIsolatedVenv(string appDir, string reqPath, string logPath, out string pyExe, out string pyConsole)
         {
-            try
+            pyExe = FindPythonPair(appDir, out pyConsole);
+            if (!string.IsNullOrEmpty(pyConsole) && CheckDependencies(pyConsole))
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(logPath));
-                var psi = new ProcessStartInfo
+                return true;
+            }
+
+            string venvDir = Path.Combine(appDir, ".venv");
+            string venvPy = Path.Combine(venvDir, "Scripts", "python.exe");
+            if (!File.Exists(venvPy))
+            {
+                string sysPy = FindSystemPython();
+                if (string.IsNullOrEmpty(sysPy)) return false;
+                if (!RunCmd(sysPy, "-m venv \"" + venvDir + "\"", logPath)) return false;
+            }
+            if (!File.Exists(venvPy)) return false;
+
+            if (File.Exists(reqPath))
+            {
+                if (!RunCmd(venvPy, "-E -m pip install --disable-pip-version-check -r \"" + reqPath + "\"", logPath))
                 {
-                    FileName = pyConsole,
-                    Arguments = "-m pip install --disable-pip-version-check -r \"" + reqPath + "\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using (var p = Process.Start(psi))
-                {
-                    if (p == null) return false;
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
-                    p.WaitForExit();
-                    File.WriteAllText(logPath, stdout + "\r\n" + stderr);
-                    return p.ExitCode == 0;
+                    return false;
                 }
             }
-            catch { return false; }
+            pyExe = FindPythonPair(appDir, out pyConsole);
+            return !string.IsNullOrEmpty(pyConsole) && CheckDependencies(pyConsole);
         }
 
         [STAThread]
@@ -104,7 +157,7 @@ namespace VantaClipsLauncher
             string vantaPy = Path.Combine(appDir, "vanta.py");
             if (!File.Exists(vantaPy))
             {
-                MessageBox.Show("Не найден файл vanta.py рядом с VANTA-Clips.exe.", "VANTA Clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Не найден файл vanta.py рядом с VANTA-Clips.exe.", "VANTA Clips 1.2.0", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
 
@@ -122,19 +175,6 @@ namespace VantaClipsLauncher
                 }
             }
             Directory.CreateDirectory(dataDir);
-
-            string pyConsole;
-            string pyExe = FindPythonPair(appDir, out pyConsole);
-            if (string.IsNullOrEmpty(pyExe) || string.IsNullOrEmpty(pyConsole))
-            {
-                MessageBox.Show(
-                    "Не найден Python 3.11+ на этом ПК.\nУстановите Python с python.org (с галочкой Add Python to PATH) и повторите запуск VANTA Clips.",
-                    "VANTA Clips",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
-                return 1;
-            }
 
             string extraArgs = string.Join(" ", args);
             bool headless = extraArgs.IndexOf("--headless", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -163,7 +203,7 @@ namespace VantaClipsLauncher
                 };
                 lblSub = new Label
                 {
-                    Text = "1.0 Personal · Запуск Obsidian AI Studio...",
+                    Text = "1.2.0 · Запуск Obsidian AI Studio...",
                     ForeColor = Color.FromArgb(148, 163, 184),
                     Font = new Font("Segoe UI", 10),
                     AutoSize = false,
@@ -176,22 +216,24 @@ namespace VantaClipsLauncher
                 Application.DoEvents();
             }
 
-            // Auto-install Python dependencies on first run if missing
+            string pyConsole;
+            string pyExe = FindPythonPair(appDir, out pyConsole);
             string reqPath = Path.Combine(appDir, "requirements.txt");
-            if (File.Exists(reqPath) && !CheckDependencies(pyConsole))
+
+            if (string.IsNullOrEmpty(pyConsole) || !CheckDependencies(pyConsole))
             {
                 if (lblSub != null)
                 {
-                    lblSub.Text = "Первый запуск · Автоустановка зависимостей...";
+                    lblSub.Text = "1.2.0 · Подготовка изолированного окружения (.venv)...";
                     Application.DoEvents();
                 }
                 string depLog = Path.Combine(dataDir, "logs", "setup_deps.log");
-                if (!InstallDependencies(pyConsole, reqPath, depLog))
+                if (!EnsureIsolatedVenv(appDir, reqPath, depLog, out pyExe, out pyConsole))
                 {
                     if (splash != null) { splash.Close(); splash.Dispose(); }
                     MessageBox.Show(
-                        "Не удалось автоматически установить зависимости Python.\nПодробности в логе: " + depLog,
-                        "VANTA Clips",
+                        "Не удалось подготовить изолированное Python-окружение VANTA Clips 1.2.0.\nУбедитесь, что установлен Python 3.11+ и проверьте лог: " + depLog,
+                        "VANTA Clips 1.2.0",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error
                     );
@@ -199,7 +241,7 @@ namespace VantaClipsLauncher
                 }
                 if (lblSub != null)
                 {
-                    lblSub.Text = "Зависимости установлены · Запуск студии...";
+                    lblSub.Text = "1.2.0 · Окружение готово · Запуск студии...";
                     Application.DoEvents();
                 }
             }
@@ -209,7 +251,7 @@ namespace VantaClipsLauncher
                 var psi = new ProcessStartInfo
                 {
                     FileName = headless ? pyConsole : pyExe,
-                    Arguments = "\"" + vantaPy + "\"" + (string.IsNullOrWhiteSpace(extraArgs) ? "" : " " + extraArgs),
+                    Arguments = "-E \"" + vantaPy + "\"" + (string.IsNullOrWhiteSpace(extraArgs) ? "" : " " + extraArgs),
                     WorkingDirectory = appDir,
                     UseShellExecute = false,
                     CreateNoWindow = true
@@ -231,7 +273,7 @@ namespace VantaClipsLauncher
                             string logFile = Path.Combine(dataDir, "logs", "desktop_runtime.log");
                             string errTail = File.Exists(logFile) ? File.ReadAllText(logFile) : "Нет журнала запуска.";
                             if (errTail.Length > 700) errTail = errTail.Substring(errTail.Length - 700);
-                            MessageBox.Show("VANTA Clips завершился при запуске:\n\n" + errTail, "VANTA Clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show("VANTA Clips 1.2.0 завершился при запуске:\n\n" + errTail, "VANTA Clips 1.2.0", MessageBoxButtons.OK, MessageBoxIcon.Error);
                             return proc.ExitCode != 0 ? proc.ExitCode : 1;
                         }
                     }
@@ -248,7 +290,7 @@ namespace VantaClipsLauncher
             catch (Exception ex)
             {
                 if (splash != null) { splash.Close(); splash.Dispose(); }
-                MessageBox.Show("Ошибка запуска VANTA Clips:\n" + ex.Message, "VANTA Clips", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Ошибка запуска VANTA Clips 1.2.0:\n" + ex.Message, "VANTA Clips 1.2.0", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }

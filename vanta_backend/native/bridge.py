@@ -95,13 +95,34 @@ def connect(port=0, headless=False):
     raise OSError("Backend unavailable")
 
 
-def configs():
-    exe = Path(sys.executable).with_name("python.exe")
-    args = ["-E", str(BASE_DIR / "vanta_mcp.py"), str(DATA_DIR.resolve())]
+def configs(tokens: dict[str, str] | None = None):
+    venv_py = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+    exe = venv_py if venv_py.is_file() else Path(sys.executable).with_name("python.exe")
+    is_installed = (
+        (BASE_DIR / "VANTA-Clips.exe").exists()
+        and not (BASE_DIR / "portable.flag").exists()
+        and not (BASE_DIR / "vanta_data").exists()
+    )
+    args = ["-E", str(BASE_DIR / "vanta_mcp.py")]
+    if not is_installed:
+        args.append(str(DATA_DIR.resolve()))
     encode = lambda x: json.dumps(x, ensure_ascii=False)
+    codex_token = (tokens or {}).get("codex", "")
+    agy_token = (tokens or {}).get("antigravity", "")
+    codex_lines = [
+        "[mcp_servers.vanta_clips]",
+        f"command = {encode(str(exe))}",
+        f"args = {encode(args)}",
+        "startup_timeout_sec = 75",
+    ]
+    if codex_token:
+        codex_lines.append(f"env = {{ VANTA_MCP_CLIENT_TOKEN = {encode(codex_token)} }}")
+    agy_entry: dict[str, object] = {"command": str(exe), "args": args}
+    if agy_token:
+        agy_entry["env"] = {"VANTA_MCP_CLIENT_TOKEN": agy_token}
     return {
-        "codex": f"[mcp_servers.vanta_clips]\ncommand = {encode(str(exe))}\nargs = {encode(args)}\nstartup_timeout_sec = 75",
-        "antigravity": json.dumps({"mcpServers": {"vanta_clips": {"command": str(exe), "args": args}}},
-                                  ensure_ascii=False, indent=2)
+        "codex": "\n".join(codex_lines),
+        "antigravity": json.dumps({"mcpServers": {"vanta_clips": agy_entry}},
+                                  ensure_ascii=False, indent=2),
     }
 
