@@ -483,3 +483,28 @@ button.secondary:disabled { opacity: 0.45; cursor: not-allowed; }
 .viewer .row,.library-tools { flex-wrap:wrap; }
 .viewer select,.library-tools select,.library-tools input { width:auto; }
 [role=alert] { color:#ffa49b; overflow-wrap:anywhere; }
+
+:root { --muted:#a3afc3; }
+:focus-visible { outline:2px solid #d9b86c; outline-offset:3px; }
+.library-tools { gap:12px; margin-bottom:16px; }
+.library-tools h1 { margin:0 auto 0 0; font-size:26px; letter-spacing:-.03em; }
+.project-shelf { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,324px),1fr)); gap:20px; align-items:start; }
+.project-card { background:var(--obsidian-2); border:1px solid var(--border); border-radius:14px; overflow:hidden; }
+.project-cover { position:relative; background:var(--obsidian-3); height:174px; }
+.project-cover img { width:100%; height:100%; object-fit:contain; }
+.project-cover span,.project-cover input { position:absolute; }
+.project-cover input { left:12px; top:12px; width:19px; height:19px; accent-color:var(--gold); }
+.project-cover span { right:12px; bottom:12px; padding:4px 8px; background:#050608db; border-radius:5px; font-variant-numeric:tabular-nums; }
+.project-body { display:grid; gap:12px; padding:16px; }
+.project-body h3 { margin:0; overflow-wrap:anywhere; }
+.project-body span,.project-body small,summary,.manifest { color:var(--platinum-2); font-size:13px; }
+.project-body .row { flex-wrap:wrap; gap:8px; }
+.project-body .row:first-child { justify-content:space-between; }
+.project-body small:first-child { color:var(--gold); }
+summary { cursor:pointer; padding:6px 0; }
+details .row { margin-top:10px; }
+.project-body form input { flex:1; min-width:100px; }
+button.danger { color:#ffb1ab; border:1px solid #883f42; }
+dialog { background:var(--obsidian-2); color:var(--platinum); border:1px solid var(--border-strong); padding:24px; width:min(600px,90vw); border-radius:14px; }
+dialog::backdrop { background:#020305c9; }
+.manifest { overflow:auto; max-height:40vh; margin-block:16px; overflow-wrap:anywhere; line-height:1.55; }

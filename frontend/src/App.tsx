@@ -1,3 +1,4 @@
+import { Projects } from './components/Projects'
 import { useEffect, useState } from 'react'
 import { api } from './api'
 import { ImportQueue } from './components/ImportQueue'
@@ -13,6 +14,8 @@ import { ClipItem, HardwareStatus, MomentItem } from './types'
 
 type Tab =
   | 'home'
+  | 'projects'
+  | 'archive'
   | 'agent'
   | 'streams'
   | 'clips'
@@ -27,6 +30,8 @@ export function App() {
   const [projectId, setProjectId] = useState<string | null>(null)
   const [studioMoment, setStudioMoment] = useState<MomentItem | null>(null)
   const [studioClip, setStudioClip] = useState<ClipItem | null>(null)
+  const [clipFilter,setClipFilter] = useState<string | null>(null)
+  const watch = (id:string) => {setClipFilter(id); setTab('clips')}
   const [hw, setHw] = useState<HardwareStatus | null>(null)
 
   useEffect(() => {
@@ -38,14 +43,16 @@ export function App() {
 
   const nav: [Tab, string, string][] = [
     ['home', '◈', 'Главная'],
+    ['projects', '▤', 'Проекты'],
+    ['clips', '▶', 'Нарезки'],
+    ['archive', '▥', 'Архив'],
+    ['settings', '⚙', 'Настройки'],
+    ['streams', '◉', 'Моменты'],
     ['agent', '❖', 'ИИ-монтажёр'],
-    ['streams', '✦', 'Трансляции'],
-    ['clips', '▶', 'Мои клипы'],
     ['editor', '▣', 'Редактор'],
     ['branding', '◇', 'Оформление'],
     ['templates', '▤', 'Шаблоны'],
     ['autopilot', '◎', 'Автоматизация'],
-    ['settings', '⚙', 'Настройки'],
   ]
 
   return (
@@ -60,7 +67,7 @@ export function App() {
           <button
             key={id}
             className={`nav-btn ${tab === id ? 'active' : ''}`}
-            onClick={() => setTab(id)}
+            onClick={() => {setClipFilter(null); setTab(id)}}
           >
             <span style={{ opacity: 0.85, width: 16, textAlign: 'center' }}>{icon}</span>
             <span>{label}</span>
@@ -95,6 +102,8 @@ export function App() {
             }}
           />
         )}
+        {(tab === 'projects' || tab === 'archive') && <Projects key={tab} archive={tab==='archive'}
+          open={id=>{setProjectId(id);setTab('streams')}} watch={watch} queue={()=>setTab('home')}/>}
         {tab === 'agent' && <AiAgentPanel projectId={projectId} />}
         {tab === 'streams' && (
           <AnalyzerMoments
@@ -108,7 +117,7 @@ export function App() {
           />
         )}
         {tab === 'clips' && (
-          <ClipsLibrary
+          <ClipsLibrary filter={clipFilter} clearFilter={()=>setClipFilter(null)}
             onOpenClipInEditor={(c) => {
               setProjectId(c.project_id)
               setStudioMoment(null)

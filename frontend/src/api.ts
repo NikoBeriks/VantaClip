@@ -17,6 +17,11 @@ async function req<T>(url: string, opts?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  library: () => req<any>('/api/native/library'),
+  lifecycle: (op:'plan'|'apply', ids:string[], action:string, token?:string) =>
+    req<any>('/api/native/library/' + op, {method:'POST', body:JSON.stringify({ids,action,token})}),
+  changeProject: (id:string, op:'rename'|'restore', title?:string) =>
+    req<any>('/api/native/library/' + encodeURIComponent(id) + '/' + op, {method:'POST',body:JSON.stringify({title})}),
   pickSource: () => req<{path:string}>('/api/native/media/pick', {method:'POST'}),
   mediaInfo: (id:string, signal:AbortSignal) => req<{vcodec:string,acodec:string,fps:number}>(
     clipUrl(id) + '/info/detail', {signal}),

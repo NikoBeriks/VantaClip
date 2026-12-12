@@ -27,6 +27,8 @@ class Gateway:
         self.legacy_queue = []
         self.last = time.monotonic()
         self.pending = 0
+        self.users = 0
+        self.maintenance = False
 
     async def idle(self):
         while True:
@@ -35,7 +37,7 @@ class Gateway:
             self.desktop = {k: v for k, v in self.desktop.items() if now - v < 60}
             if not self.desktop and not self.persistent:
                 self.api.monitor_service.stop()
-            if self.pending or self.desktop or self.service.session_list() or self.api._EXECUTOR.busy():
+            if self.users or self.pending or self.desktop or self.service.session_list() or self.api._EXECUTOR.busy():
                 self.last = now
             if not self.persistent and now-self.last > 90:
                 self.server.should_exit = True
@@ -87,7 +89,22 @@ class Gateway:
         host = f"127.0.0.1:{self.port}"
         if request.headers.get("host") != host:
             return Response(status_code=403)
+        # Admission happens on the broker event loop, before any await. The filesystem
+        # transaction excludes desktop writers, active readers and signed tool calls.
         path = request.url.path
+        exclusive = path == "/api/native/library/apply" and request.method == "POST"
+        if self.maintenance or (exclusive and (self.users or self.api._EXECUTOR.busy())):
+            return Response("Библиотека занята. Завершите активные операции.", status_code=409)
+        self.users += 1
+        self.maintenance = exclusive
+        try:
+            return await self.dispatch(request, call_next, host, path)
+        finally:
+            self.users -= 1
+            if exclusive:
+                self.maintenance = False
+
+    async def dispatch(self, request, call_next, host, path):
         if path == "/_native" and request.method == "POST":
             self.pending += 1
             try:

@@ -4,10 +4,12 @@ import { api, clipUrl } from '../api'
 import { ClipItem } from '../types'
 
 interface Props {
+  filter: string | null
+  clearFilter: () => void
   onOpenClipInEditor: (clip: ClipItem) => void
 }
 
-export function ClipsLibrary({ onOpenClipInEditor }: Props) {
+export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props) {
   const [clips, setClips] = useState<ClipItem[]>([])
   const [activePreview, setActivePreview] = useState<ClipItem | null>(null)
   const [qcMap, setQcMap] = useState<Record<string, any>>({})
@@ -17,7 +19,7 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
   const [query, setQuery] = useState('')
   const [aspect, setAspect] = useState('')
   const [order, setOrder] = useState('date')
-  const visible = clips.filter(c => c.export_path && (!aspect || c.aspect === aspect)
+  const visible = clips.filter(c => (!filter || filter === c.project_id) && c.export_path && (!aspect || c.aspect === aspect)
     && (c.title + ' ' + c.project_title).toLowerCase().includes(query.toLowerCase()))
   if (order === 'title') visible.sort((a,b) => a.title.localeCompare(b.title))
   if (order === 'duration') visible.sort((a,b) => (b.end_time - b.start_time) - (a.end_time - a.start_time))
@@ -64,6 +66,7 @@ export function ClipsLibrary({ onOpenClipInEditor }: Props) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div className="row library-tools">
         <h1>Нарезки</h1>
+        {filter && <button onClick={clearFilter}>Все проекты</button>}
         <input aria-label="Поиск" placeholder="Клип или проект" value={query} onChange={e => setQuery(e.target.value)}/>
         <select aria-label="Формат" value={aspect} onChange={e => setAspect(e.target.value)}>
           <option value="">Все форматы</option>{['9:16','16:9','1:1','4:5'].map(x => <option key={x}>{x}</option>)}

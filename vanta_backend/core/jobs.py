@@ -180,6 +180,17 @@ class JobStore:
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS project_archive (
+                    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                    archived_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS file_operations (
+                    id TEXT PRIMARY KEY, phase TEXT NOT NULL, manifest TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS job_metrics (
+                    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, data TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS monitors (
                     id TEXT PRIMARY KEY,
                     platform TEXT NOT NULL,

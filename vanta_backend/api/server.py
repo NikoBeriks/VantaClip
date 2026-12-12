@@ -19,6 +19,7 @@ from ..native import bridge, editing, gateway
 from .clipmaster import cancel_auto_job as cancel_clipmaster_auto_job, router as clipmaster_router
 from ..native.contract import Fault
 from fastapi.responses import Response
+from .library import router as library_router, restoring, start_restore
 from .playback import router as playback_router
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -387,15 +388,16 @@ async def _lifespan(_app: FastAPI):
     if runtime:
         bridge.publish(runtime.port, runtime.key)
         idle = asyncio.create_task(runtime.idle())
+    from ..core.library import recover
+    from ..core.jobs import _connect
+    with _connect(store.db_path) as db:
+        recover(db)
     recoverable = store.mark_interrupted_on_startup()
-    try:
-        from ..native.queue import cleanup_orphaned_temp_files
-        cleanup_orphaned_temp_files(store)
-    except Exception:
-        pass
     for j in recoverable:
         if j["status"] == "queued":
-            if j["kind"].startswith("mcp:"):
+            if j["kind"] in ("restore", "clipmaster_auto"):
+                store.update_job(j["id"], status="interrupted", message="Подтвердите возобновление после перезапуска")
+            elif j["kind"].startswith("mcp:"):
                 if runtime:
                     _EXECUTOR.submit(runtime.service.queue.run, j["id"])
             elif not runtime or runtime.persistent:
@@ -416,6 +418,7 @@ app = FastAPI(title=APP_NAME, version=APP_VERSION, lifespan=_lifespan)
 gateway.install(app)
 app.include_router(clipmaster_router)
 app.include_router(playback_router)
+app.include_router(library_router)
 
 
 def native_control(action, jid):
@@ -660,6 +663,12 @@ def resume_job_ep(job_id: str) -> dict[str, Any]:
         return native_control("resume_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    if job["status"] not in ("interrupted", "failed", "paused"):
+        raise HTTPException(409, "Недоступно для этого состояния")
+    if job["kind"] == "restore":
+        store.update_job(job_id, status="queued", error=None)
+        start_restore(app.state.gateway.service, job_id)
+        return {"ok": True}
     store.update_job(job_id, status="queued", error=None, message="Возобновление задачи...")
     _EXECUTOR.submit(_run_pipeline_job, job_id, None, None, True)
     return {"ok": True, "job": store.get_job(job_id)}
@@ -683,6 +692,8 @@ def cancel_job_ep(job_id: str) -> dict[str, Any]:
         return native_control("cancel_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    if job["kind"] == "restore" and job_id in restoring:
+        restoring[job_id].set()
     if job["kind"] == "clipmaster_auto":
         cancel_clipmaster_auto_job(job_id)
     store.update_job(job_id, status="cancelled", message="Задача отменена пользователем")
@@ -1316,21 +1327,8 @@ def storage_stats_ep() -> dict[str, Any]:
 
 
 @app.post("/api/storage/cleanup")
-@serialized
-def storage_cleanup_ep() -> dict[str, Any]:
-    """Clean temporary render work folders and cache only. Never deletes user sources or exported MP4s."""
-    freed = 0
-    for w in list(EXPORTS_DIR.rglob(".work_*")):
-        if w.is_dir():
-            for f in w.rglob("*"):
-                if f.is_file():
-                    freed += f.stat().st_size
-            shutil.rmtree(w, ignore_errors=True)
-    for f in list(CACHE_DIR.glob("*")):
-        if f.is_file():
-            freed += f.stat().st_size
-            f.unlink(missing_ok=True)
-    return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 2)}
+def storage_cleanup_ep():
+    raise HTTPException(409, "Выберите проект и подтвердите список временных файлов в разделе «Проекты».")
 
 
 # --- VANTA 1.1 Unified Visual Studio Endpoints ---

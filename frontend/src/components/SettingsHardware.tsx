@@ -262,16 +262,7 @@ export function SettingsHardware() {
           </div>
         )}
         <div className="row">
-          <button
-            className="secondary"
-            onClick={async () => {
-              const r = await api.storageCleanup()
-              setCleanupMsg(`Очищено ${r.freed_mb} МБ временных файлов. Исходники и готовые клипы сохранены.`)
-              loadDiagnostics()
-            }}
-          >
-            Очистить временные файлы и кэш
-          </button>
+          <span>Для очистки откройте «Проекты» и выберите «Действия».</span>
           <button className="secondary" onClick={loadDiagnostics}>Повторить диагностику</button>
           {cleanupMsg && <span style={{ color: 'var(--ok)', fontSize: 12 }}>{cleanupMsg}</span>}
         </div>
