@@ -7,12 +7,12 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("VANTA Clips")]
-[assembly: AssemblyDescription("VANTA Clips 1.4.0-rc.2 — Obsidian AI Studio, ClipMaster & Native MCP")]
+[assembly: AssemblyDescription("VANTA Clips 1.4.0-rc.3-dev — Obsidian AI Studio, ClipMaster & Native MCP")]
 [assembly: AssemblyCompany("VANTA Personal Studio")]
 [assembly: AssemblyProduct("VANTA Clips")]
 [assembly: AssemblyVersion("1.4.0.0")]
 [assembly: AssemblyFileVersion("1.4.0.0")]
-[assembly: AssemblyInformationalVersion("1.4.0-rc.2")]
+[assembly: AssemblyInformationalVersion("1.4.0-rc.3-dev")]
 
 namespace VantaClipsLauncher
 {
@@ -90,33 +90,43 @@ namespace VantaClipsLauncher
                     string stdout = p.StandardOutput.ReadToEnd();
                     errThread.Join(15000);
                     p.WaitForExit();
-                    File.AppendAllText(logPath, ">>> " + exe + " " + args + "\r\n" + stdout + "\r\n" + stderr + "\r\n");
+                    File.AppendAllText(logPath, DateTime.Now.ToString("s") + " Python exit=" + p.ExitCode + Environment.NewLine);
                     return p.ExitCode == 0;
                 }
             }
             catch (Exception ex)
             {
-                try { File.AppendAllText(logPath, "EXCEPTION: " + ex + "\r\n"); } catch { }
+                try { File.AppendAllText(logPath, "Python: " + ex.GetType().Name + Environment.NewLine); } catch { }
                 return false;
             }
         }
 
+        static string missing = "";
         static bool CheckDependencies(string pyConsole)
         {
+            missing = "";
             try
             {
                 var psi = new ProcessStartInfo
                 {
                     FileName = pyConsole,
-                    Arguments = "-E -c \"from importlib.util import find_spec; import importlib.metadata as m; import sys; names='fastapi uvicorn httpx PIL python_multipart jsonschema mcp_types mcp av faster_whisper cv2'.split(); sys.exit(0 if all(find_spec(n) for n in names) and m.version('mcp') == '2.3.0' else 1)\"",
+                    Arguments = RuntimeFiles.Check(AppDomain.CurrentDomain.BaseDirectory),
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
                 using (var p = Process.Start(psi))
                 {
                     if (p == null) return false;
-                    p.WaitForExit(15000);
-                    return p.HasExited && p.ExitCode == 0;
+                    if (!p.WaitForExit(30000)) { p.Kill(); return false; }
+                    if (p.ExitCode >= 100 && p.ExitCode < 200)
+                    {
+                        // Only read names from the manifest-verified requirements file.
+                        int index = p.ExitCode - 100;
+                        foreach (string line in File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "requirements.txt")))
+                            if (line.Trim() != "" && !line.StartsWith("#") && index-- == 0)
+                                missing = "Проверьте пакет " + line + ". ";
+                    }
+                    return p.ExitCode == 0;
                 }
             }
             catch { return false; }
@@ -159,12 +169,6 @@ namespace VantaClipsLauncher
 
             string appDir = AppDomain.CurrentDomain.BaseDirectory;
             string vantaPy = Path.Combine(appDir, "vanta.py");
-            if (!File.Exists(vantaPy))
-            {
-                MessageBox.Show("Не найден файл vanta.py рядом с VANTA-Clips.exe.", "VANTA Clips 1.4.0-rc.2", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return 1;
-            }
-
             // Determine data dir: portable if portable.flag or local vanta_data exists, else %LOCALAPPDATA%\VANTA Clips\data
             string dataDir = Environment.GetEnvironmentVariable("VANTA_DATA_DIR");
             if (string.IsNullOrWhiteSpace(dataDir))
@@ -183,119 +187,139 @@ namespace VantaClipsLauncher
             string extraArgs = string.Join(" ", args);
             bool headless = extraArgs.IndexOf("--headless", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            Form splash = null;
-            Label lblSub = null;
-            if (!headless)
+            string logs = Path.Combine(dataDir, "logs");
+            Directory.CreateDirectory(logs);
+            string log = Path.Combine(logs, "native.log");
+            bool repair = false;
+            while (true)
             {
-                splash = new Form
+                Form splash = null;
+                int code = 35;
+                string stage = "Проверка обновления";
+                try
                 {
-                    FormBorderStyle = FormBorderStyle.None,
-                    StartPosition = FormStartPosition.CenterScreen,
-                    Size = new Size(440, 175),
-                    BackColor = Color.FromArgb(10, 12, 18),
-                    TopMost = true
-                };
-                var lblTitle = new Label
-                {
-                    Text = "VANTA CLIPS",
-                    ForeColor = Color.FromArgb(238, 242, 249),
-                    Font = new Font("Segoe UI", 18, FontStyle.Bold),
-                    AutoSize = false,
-                    TextAlign = ContentAlignment.MiddleCenter,
-                    Dock = DockStyle.Top,
-                    Height = 76
-                };
-                lblSub = new Label
-                {
-                    Text = "1.4.0-rc.2 · Запуск Obsidian AI Studio...",
-                    ForeColor = Color.FromArgb(148, 163, 184),
-                    Font = new Font("Segoe UI", 10),
-                    AutoSize = false,
-                    TextAlign = ContentAlignment.TopCenter,
-                    Dock = DockStyle.Fill
-                };
-                splash.Controls.Add(lblSub);
-                splash.Controls.Add(lblTitle);
-                splash.Show();
-                Application.DoEvents();
-            }
-
-            string pyConsole;
-            string pyExe = FindPythonPair(appDir, out pyConsole);
-            string reqPath = Path.Combine(appDir, "requirements.txt");
-
-            if (string.IsNullOrEmpty(pyConsole) || !CheckDependencies(pyConsole))
-            {
-                if (lblSub != null)
-                {
-                    lblSub.Text = "1.4.0-rc.2 · Подготовка изолированного окружения (.venv)...";
-                    Application.DoEvents();
-                }
-                string depLog = Path.Combine(dataDir, "logs", "setup_deps.log");
-                if (!EnsureIsolatedVenv(appDir, reqPath, depLog, out pyExe, out pyConsole))
-                {
-                    if (splash != null) { splash.Close(); splash.Dispose(); }
-                    MessageBox.Show(
-                        "Не удалось подготовить изолированное Python-окружение VANTA Clips 1.4.0-rc.2.\nУбедитесь, что установлен Python 3.11+ и проверьте лог: " + depLog,
-                        "VANTA Clips 1.4.0-rc.2",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error
-                    );
-                    return 1;
-                }
-                if (lblSub != null)
-                {
-                    lblSub.Text = "1.4.0-rc.2 · Окружение готово · Запуск студии...";
-                    Application.DoEvents();
-                }
-            }
-
-            try
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = headless ? pyConsole : pyExe,
-                    Arguments = "-E \"" + vantaPy + "\"" + (string.IsNullOrWhiteSpace(extraArgs) ? "" : " " + extraArgs),
-                    WorkingDirectory = appDir,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                psi.EnvironmentVariables["VANTA_DATA_DIR"] = dataDir;
-                psi.EnvironmentVariables["PYTHONUTF8"] = "1";
-
-                var proc = Process.Start(psi);
-                if (splash != null)
-                {
-                    for (int tick = 0; tick < 25; tick++)
+                    if (!headless)
                     {
-                        Thread.Sleep(120);
+                        splash = new Form { FormBorderStyle = FormBorderStyle.None,
+                            StartPosition = FormStartPosition.CenterScreen, Size = new Size(460, 150),
+                            BackColor = Color.FromArgb(10, 12, 18) };
+                        splash.Controls.Add(new Label { Text = "VANTA CLIPS\r\n" + RuntimeFiles.Version +
+                            (repair ? " · Восстановление…" : " · Запуск Obsidian AI Studio…"),
+                            ForeColor = Color.White, Font = new Font("Segoe UI", 13),
+                            Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter });
+                        splash.Show();
                         Application.DoEvents();
-                        if (proc != null && proc.HasExited)
+                    }
+                    if (Directory.Exists(Path.Combine(appDir, ".updating")) &&
+                        !(repair && File.Exists(Path.Combine(appDir, ".updating", "launcher-repair"))))
+                        throw new IOException();
+                    if (repair || (!Directory.Exists(Path.Combine(appDir, ".venv")) &&
+                                   !Directory.Exists(Path.Combine(appDir, "python"))))
+                    {
+                        stage = "Восстановление файлов и Python";
+                        code = 38;
+                        RuntimeFiles.Update(appDir, dataDir, false, () => {
+                            string console;
+                            FindPythonPair(appDir, out console);
+                            return console != null && CheckDependencies(console);
+                        }, () => {
+                            code = 31;
+                            string exe, console;
+                            if (!EnsureIsolatedVenv(appDir, Path.Combine(appDir, "requirements.txt"),
+                                Path.Combine(logs, "setup_deps.log"), out exe, out console))
+                                throw new IOException();
+                        });
+                    }
+                    stage = "Проверка файлов";
+                    code = 36;
+                    using (var lease = File.Open(Path.Combine(appDir, ".runtime-use"), FileMode.OpenOrCreate,
+                                                 FileAccess.ReadWrite, FileShare.ReadWrite))
+                    {
+                        RuntimeFiles.Verify(appDir);
+                        stage = "Проверка Python";
+                        code = 31;
+                        string pyConsole;
+                        string pyExe = FindPythonPair(appDir, out pyConsole);
+                        if (pyConsole == null || !CheckDependencies(pyConsole)) throw new IOException();
+                        stage = "Подключение к локальному серверу";
+                        code = 34;
+                        var psi = new ProcessStartInfo {
+                            FileName = headless ? pyConsole : pyExe,
+                            Arguments = "-E -X utf8 \"" + vantaPy + "\" " + extraArgs,
+                            WorkingDirectory = appDir, UseShellExecute = false, CreateNoWindow = true
+                        };
+                        psi.EnvironmentVariables["VANTA_DATA_DIR"] = dataDir;
+                        psi.EnvironmentVariables.Remove("VANTA_MCP_CLIENT_TOKEN");
+                        using (var proc = Process.Start(psi))
                         {
-                            splash.Close();
-                            splash.Dispose();
-                            string logFile = Path.Combine(dataDir, "logs", "desktop_runtime.log");
-                            string errTail = File.Exists(logFile) ? File.ReadAllText(logFile) : "Нет журнала запуска.";
-                            if (errTail.Length > 700) errTail = errTail.Substring(errTail.Length - 700);
-                            MessageBox.Show("VANTA Clips 1.4.0-rc.2 завершился при запуске:\n\n" + errTail, "VANTA Clips 1.4.0-rc.2", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                            return proc.ExitCode != 0 ? proc.ExitCode : 1;
+                            if (splash != null)
+                            {
+                                for (int tick = 0; tick < 25 && !proc.WaitForExit(120); tick++)
+                                    Application.DoEvents();
+                                splash.Dispose();
+                                splash = null;
+                            }
+                            proc.WaitForExit();
+                            code = proc.ExitCode;
+                            if (code == 0 || headless) return code;
                         }
                     }
-                    splash.Close();
-                    splash.Dispose();
                 }
-                if (headless && proc != null)
-                {
-                    proc.WaitForExit();
-                    return proc.ExitCode;
-                }
-                return 0;
+                catch (Exception) { }
+                finally { if (splash != null) splash.Dispose(); }
+                string report = RuntimeFiles.Version + " · " + stage + " · " + code + Environment.NewLine + Reason(code);
+                try { File.AppendAllText(log, DateTime.Now.ToString("s") + " Launcher " + code + Environment.NewLine); }
+                catch (IOException) { }
+                if (headless) return code;
+                var choice = Recovery(report, log);
+                if (choice != DialogResult.Retry && choice != DialogResult.Yes) return code;
+                repair = choice == DialogResult.Yes;
             }
-            catch (Exception ex)
+        }
+
+        static string Reason(int code)
+        {
+            switch (code)
             {
-                if (splash != null) { splash.Close(); splash.Dispose(); }
-                MessageBox.Show("Ошибка запуска VANTA Clips 1.4.0-rc.2:\n" + ex.Message, "VANTA Clips 1.4.0-rc.2", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return 1;
+                case 23: case 37: return "Профиль занят или работает другая версия. Завершите задачи и закройте VANTA MCP и старые окна.";
+                case 31: return missing + "Проверьте Python 3.11+, зависимости requirements.txt и MCP 2.3.0. Для восстановления окружения может понадобиться интернет.";
+                case 32: return "Ошибка SQLite. Сохраните копию библиотеки. Восстановление запуска не изменяет базу.";
+                case 33: return "Локальный порт недоступен. Освободите его или запустите без --port.";
+                case 35: return "Установка не завершена или файлы недоступны. Повторите Setup.";
+                case 36: return "Файлы отсутствуют или отличаются от сборки. Выберите восстановление.";
+                case 38: return "Восстановление прервано. Закройте VANTA Clips и VANTA MCP, проверьте доступ к папке и повторите Setup.";
+                default: return "Сервер или окно не подтвердили готовность. Откройте журнал для уточнения этапа.";
+            }
+        }
+
+        static DialogResult Recovery(string report, string log)
+        {
+            using (var form = new Form { Text = "VANTA Clips · Восстановление запуска",
+                StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(620, 250),
+                Font = new Font("Segoe UI", 10), AutoScaleMode = AutoScaleMode.Dpi })
+            {
+                form.Controls.Add(new Label { Text = report, Left = 20, Top = 18, Width = 580, Height = 100 });
+                var retry = new Button { Text = "Повторить подключение", DialogResult = DialogResult.Retry };
+                var repair = new Button { Text = "Восстановить запуск", DialogResult = DialogResult.Yes };
+                var open = new Button { Text = "Открыть журнал" };
+                var copy = new Button { Text = "Копировать диагностику" };
+                open.Click += (sender, e) => {
+                    try { Process.Start("notepad.exe", "\"" + log + "\""); }
+                    catch { MessageBox.Show("Не удалось открыть журнал."); }
+                };
+                copy.Click += (sender, e) => {
+                    try { Clipboard.SetText(report); copy.Text = "Скопировано"; }
+                    catch { MessageBox.Show("Буфер обмена недоступен."); }
+                };
+                int n = 0;
+                foreach (var b in new[] { retry, repair, open, copy })
+                {
+                    b.SetBounds(20 + 295 * (n % 2), 125 + 50 * (n / 2), 280, 42);
+                    form.Controls.Add(b);
+                    n++;
+                }
+                form.AcceptButton = retry;
+                return form.ShowDialog();
             }
         }
     }

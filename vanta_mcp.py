@@ -6,6 +6,14 @@ from pathlib import Path
 import secrets
 import sys
 
+if __name__ == "__main__":
+    try:
+        import runtime_guard
+        _lease = runtime_guard.acquire()
+    except (ImportError, OSError, ValueError):
+        print("VANTA: runtime incomplete or update active. Use Setup.", file=sys.stderr)
+        raise SystemExit(35)
+
 ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
 if len(sys.argv) == 2:

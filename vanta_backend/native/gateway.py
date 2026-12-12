@@ -61,7 +61,8 @@ class Gateway:
             if self.maintenance and op not in ("ping","keep","leave"):
                 return Response(status_code=409)
             if op == "ping":
-                result = {"port": self.port}
+                result = bridge.status(self.port)
+                result["ready"] = not (self.maintenance or getattr(self.server, "should_exit", False))
             elif op == "window":
                 self.tickets = {k: v for k, v in self.tickets.items() if v > now}
                 ticket = secrets.token_urlsafe(32)
@@ -75,8 +76,10 @@ class Gateway:
                         self.api._EXECUTOR.submit(self.api._run_pipeline_job, jid, None, None, True)
                 result = {"ticket": ticket}
             elif op == "keep":
-                self.desktop[msg["session"]] = self.last
-                result = {}
+                attached = msg["session"] in self.desktop
+                if attached:
+                    self.desktop[msg["session"]] = self.last
+                result = {"attached": attached}
             elif op == "leave":
                 self.desktop.pop(msg["session"], None)
                 result = {}

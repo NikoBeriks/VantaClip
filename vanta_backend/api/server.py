@@ -6,6 +6,7 @@ import asyncio
 import json
 from functools import wraps
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -421,14 +422,17 @@ monitor_service = StreamMonitorService(store, _enqueue_from_monitor, interval_se
 async def _lifespan(_app: FastAPI):
     runtime = getattr(_app.state, "gateway", None)
     idle = None
-    if runtime:
-        bridge.publish(runtime.port, runtime.key)
-        idle = asyncio.create_task(runtime.idle())
     from ..core.library import recover
     from ..core.jobs import _connect
-    with _connect(store.db_path) as db:
-        recover(db)
-    recoverable = store.mark_interrupted_on_startup()
+    try:
+        with _connect(store.db_path) as db:
+            recover(db)
+        recoverable = store.mark_interrupted_on_startup()
+    except sqlite3.Error:
+        if runtime:
+            runtime.startup_error = 32
+            bridge.log("recovery", "sqlite")
+        raise
     for j in recoverable:
         if j["status"] == "queued":
             if QA_COPY or j["kind"] in ("restore", "clipmaster_auto"):
@@ -443,6 +447,9 @@ async def _lifespan(_app: FastAPI):
     if not QA_COPY and (not runtime or runtime.persistent):
         monitor_service.start()
     try:
+        if runtime:
+            bridge.publish(runtime.port, runtime.key)
+            idle = asyncio.create_task(runtime.idle())
         yield
     finally:
         if idle:

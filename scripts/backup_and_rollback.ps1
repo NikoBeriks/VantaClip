@@ -178,6 +178,12 @@ elseif ($Action -eq "Rollback") {
     if ([string]::IsNullOrWhiteSpace($BackupDir)) { throw "-BackupDir is required for Rollback" }
     $m = Test-BackupManifest -Root $BackupDir
 
+    if ((Test-Path -LiteralPath (Join-Path $InstallDir "runtime.sha256")) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir ".updating")) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir "bin\vanta-stream-worker.exe"))) {
+        throw "Legacy 1.1.2 rollback cannot safely restore 1.4 runtime. See RC3_HANDOFF.md."
+    }
+
     # Remove 1.2-only code directories before restoring 1.1.2 app files (never touch data/projects or data/exports!)
     foreach ($sub in @("vanta_backend", "frontend")) {
         $target = Join-Path $InstallDir $sub
@@ -189,7 +195,7 @@ elseif ($Action -eq "Rollback") {
     }
 
     # Remove SQLite WAL/SHM sidecars before restoring vanta.db
-    foreach ($sidecar in @("vanta.db-wal", "vanta.db-shm", "runtime.dpapi", "runtime.lock")) {
+    foreach ($sidecar in @("vanta.db-wal", "vanta.db-shm")) {
         $p = Join-Path $DataDir $sidecar
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
     }
