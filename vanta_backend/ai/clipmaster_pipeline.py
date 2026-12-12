@@ -17,6 +17,10 @@ local videos without manual window selection:
 from __future__ import annotations
 
 import base64
+import math
+from contextlib import ExitStack, nullcontext
+from ..ingest.stream import VOD, Stream
+from ..core.resources import guard
 import io
 import json
 import re
@@ -130,24 +134,26 @@ def _snap_bounds_to_speech(
     return round(max(0.0, s0), 3), round(min(duration, max(s0 + 1.0, s1)), 3)
 
 
-def _build_candidate_contact_sheet(video_path: Path, candidates: list[dict[str, Any]], max_tiles: int = 9) -> str | None:
+def _build_candidate_contact_sheet(video_path: Path | None, candidates: list[dict[str, Any]], max_tiles: int = 9) -> str | None:
     """Build one compact labeled contact sheet JPEG covering top candidate midpoints (1 image = 9 candidates)."""
     subset = candidates[:max_tiles]
     if not subset:
         return None
     times = [round((float(c["start"]) + float(c["end"])) / 2.0, 2) for c in subset]
     try:
-        res = media.frames(video_path, times, sheet=False)
-        raw_imgs = res.get("_images") or []
+        raw_imgs = (media.frames(video_path, times, sheet=False)["_images"]
+                    if video_path else [c["_tile"] for c in subset])
         if not raw_imgs:
             return None
         cols = min(3, len(raw_imgs))
         rows = (len(raw_imgs) + cols - 1) // cols
-        tile_w, tile_h = 384, 216
+        tile_w, tile_h = (320, 180) if video_path else (160, 90)
         grid = Image.new("RGB", (tile_w * cols, (tile_h + 22) * rows), (14, 14, 18))
         draw = ImageDraw.Draw(grid)
         for idx, b64 in enumerate(raw_imgs):
-            im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB").resize((tile_w, tile_h))
+            data = base64.b64decode(b64)
+            im = (Image.open(io.BytesIO(data)).convert("RGB").resize((tile_w, tile_h))
+                  if video_path else Image.frombytes("L",(160,90),data).convert("RGB"))
             x = (idx % cols) * tile_w
             y = (idx // cols) * (tile_h + 22)
             grid.paste(im, (x, y))
@@ -366,9 +372,18 @@ def _build_clipmaster_plan_for_candidate(
     }
 
 
-def run_clipmaster_stream_pipeline(
+def run_clipmaster_stream_pipeline(service, **options):
+    with ExitStack() as stack:
+        return _pipeline(service, stack=stack, **options)
+
+
+def _pipeline(
     service: Any,
     *,
+    stack: ExitStack,
+    mode: str = "smart",
+    checkpoint=None,
+    persist=lambda: None,
     project_id: str | None = None,
     source_url: str | None = None,
     aspect: str = "9:16",
@@ -388,7 +403,9 @@ def run_clipmaster_stream_pipeline(
 ) -> dict[str, Any]:
     """Run the full automated VANTA ClipMaster 1.3.0 pipeline on a Twitch VOD or local video."""
     t_start = time.monotonic()
-    run_id = "cmrun_" + uuid.uuid4().hex[:10]
+    cp = checkpoint if checkpoint is not None else {}
+    run_id = cp.setdefault("run_id","cmrun_" + uuid.uuid4().hex[:10])
+    persist()
     stage_timings: dict[str, int] = {}
     api_calls = 0
     token_usage: list[dict[str, int]] = []
@@ -397,109 +414,125 @@ def run_clipmaster_stream_pipeline(
     def report(stage: str, pct: float, msg: str) -> None:
         check_cancelled(cancel_event)
         if progress_cb:
-            progress_cb(stage, pct, msg)
+            progress_cb(stage, min(.99, pct) if stage != "done" else 1, msg)
 
     store = service.store
     api = service.api
     settings = api.load_settings()
+    guard(cancel_event,lambda msg:report("waiting",.01,msg))
+    stream = None
 
     # --- Stage 0: Ingest if project has no video_path yet ---
     t0 = time.monotonic()
     proj = store.get_project(project_id) if project_id else None
-    if not proj or not proj.get("video_path"):
-        src = str(source_url or (proj.get("source_url") if proj else "") or "").strip()
-        require(src, "invalid_parameters", "Provide project_id with video or source_url")
-        report("ingesting", 0.05, "Загрузка видео / Twitch VOD...")
-        if not proj:
-            proj = store.create_project(title="ClipMaster Проект", source_url=src)
-            project_id = proj["id"]
-        ing = ingest_source(
-            project_id,
-            src,
-            progress_cb=lambda p, msg: report("ingesting", round(0.05 + p * 0.15, 3), msg),
-        )
-        proj = store.update_project(
-            project_id,
-            title=ing["title"],
-            platform=ing["platform"],
-            video_path=ing["video_path"],
-            audio_path=ing["audio_path"],
-            chat_path=ing["chat_path"],
-            duration=ing["media_info"]["duration"],
-            game_hint=ing["game_hint"],
-        )
-    stage_timings["ingest_ms"] = round((time.monotonic() - t0) * 1000)
-
-    proj_dir = PROJECTS_DIR / project_id
-    proj_dir.mkdir(parents=True, exist_ok=True)
-    video_path = Path(proj["video_path"])
-    audio_path = Path(proj["audio_path"]) if proj.get("audio_path") else None
-    if not audio_path or not audio_path.exists():
-        # Extract 16kHz WAV if missing
-        from ..ingest.downloader import extract_audio_wav
-        audio_path = extract_audio_wav(video_path, proj_dir / "audio_16k.wav")
-        store.update_project(project_id, audio_path=str(audio_path))
-        proj = store.get_project(project_id)
-
-    info = probe_media(video_path)
-    duration = float(info.get("duration") or proj.get("duration") or 0.0)
-    require(duration >= 3.0, "source_duration_mismatch", "Source video too short")
-    if abs(duration - float(proj.get("duration") or 0.0)) > 0.05:
-        proj = store.update_project(project_id, duration=duration)
-
-    # --- Stage 1a: Whisper Transcription (cached) ---
-    t0 = time.monotonic()
-    tr_path = Path(proj["transcript_path"]) if proj.get("transcript_path") else (proj_dir / "transcript.json")
-    if tr_path.exists():
-        transcript = json.loads(tr_path.read_text(encoding="utf-8"))
-        # Ensure transcript.json is inside project_dir so media.speech() finds it
-        local_tr = proj_dir / "transcript.json"
-        if tr_path.resolve() != local_tr.resolve() and not local_tr.exists():
-            local_tr.write_text(json.dumps(transcript, ensure_ascii=False), encoding="utf-8")
+    source = source_url or (proj or {}).get("source_url") or ""
+    if proj and not proj.get("video_path") and mode == "smart" and VOD.fullmatch(source):
+        stream = Stream(project_id,source,settings,report,cancel_event)
+        stack.callback(stream.close)
+        stream.connect()
+        if cp.setdefault("hls",stream.signature) != stream.signature:
+            raise RuntimeError("HLS изменился. Для повторного анализа нужен новый проект.")
+        persist()
+        duration = stream.duration
+        proj = store.update_project(project_id, platform="twitch", title=stream.title, source_url=stream.source,
+                                    duration=duration)
+        transcript, raw_candidates = stream.analyze(project_id)
+        proj = store.update_project(project_id,transcript_path=str(media.project_dir(project_id)/"transcript.json"))
+        raw_candidates, _ = _deduplicate_candidates(raw_candidates)
+        tr_segments = transcript["segments"]
+        webcam_info = {"has_webcam":any((c.get("_camera") or {}).get("has_webcam") for c in raw_candidates)}
+        video_path = None
+        stage_timings["stream_analysis_ms"] = round((time.monotonic()-t0)*1000)
     else:
-        report("transcribing", 0.22, "Распознавание речи (Whisper CUDA)...")
-        transcript = transcribe_audio_chunked(
-            audio_path,
-            proj_dir,
-            preferred_model=settings.get("whisper_model", "medium"),
-            language=settings.get("whisper_language", "ru"),
-            use_cuda=bool(settings.get("use_cuda", True)),
-            progress_cb=lambda p, msg: report("transcribing", round(0.22 + p * 0.20, 3), msg),
+        if not proj or not proj.get("video_path"):
+            src = str(source_url or (proj.get("source_url") if proj else "") or "").strip()
+            require(src, "invalid_parameters", "Provide project_id with video or source_url")
+            report("ingesting", 0.05, "Загрузка видео / Twitch VOD...")
+            if not proj:
+                proj = store.create_project(title="ClipMaster Проект", source_url=src)
+                project_id = proj["id"]
+            ing = ingest_source(
+                project_id,
+                src,
+                cancel_event=cancel_event, max_height=10000,
+                progress_cb=lambda p, msg: report("audio" if p>=.85 else "ingesting", round(0.05 + p * 0.15, 3), msg),
+            )
+            proj = store.update_project(
+                project_id,
+                title=ing["title"],
+                platform=ing["platform"],
+                video_path=ing["video_path"],
+                audio_path=ing["audio_path"],
+                chat_path=ing["chat_path"],
+                duration=ing["media_info"]["duration"],
+                game_hint=ing["game_hint"],
+            )
+        stage_timings["ingest_ms"] = round((time.monotonic() - t0) * 1000)
+
+        proj_dir = PROJECTS_DIR / project_id
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        video_path = Path(proj["video_path"])
+        audio_path = Path(proj["audio_path"]) if proj.get("audio_path") else None
+        if not audio_path or not audio_path.exists():
+            # Extract 16kHz WAV if missing
+            from ..ingest.downloader import extract_audio_wav
+            audio_path = extract_audio_wav(video_path, proj_dir / "audio_16k.wav",cancel_event)
+            store.update_project(project_id, audio_path=str(audio_path))
+            proj = store.get_project(project_id)
+
+        info = probe_media(video_path)
+        duration = float(info.get("duration") or proj.get("duration") or 0.0)
+        require(duration >= 3.0, "source_duration_mismatch", "Source video too short")
+        if abs(duration - float(proj.get("duration") or 0.0)) > 0.05:
+            proj = store.update_project(project_id, duration=duration)
+
+        # --- Stage 1a: Whisper Transcription (cached) ---
+        t0 = time.monotonic()
+        if audio_path:
+            report("transcribing", 0.22, "Распознавание речи")
+            transcript = transcribe_audio_chunked(
+                audio_path,
+                proj_dir,
+                preferred_model=settings.get("whisper_model", "medium"),
+                language=settings.get("whisper_language", "ru"),
+                use_cuda=bool(settings.get("use_cuda", True)), cancel_event=cancel_event,
+                allow_cpu=bool(settings.get("whisper_cpu_fallback",True)),
+                progress_cb=lambda p, msg: report("transcribing", round(0.22 + p * 0.20, 3), msg),
+            )
+            store.update_project(project_id, transcript_path=str(proj_dir / "transcript.json"))
+        stage_timings["transcribe_ms"] = round((time.monotonic() - t0) * 1000)
+        tr_segments = transcript.get("segments") or []
+
+        # --- Stage 1b: Local Multi-Signal Discovery & Webcam Detection (0 API calls!) ---
+        t0 = time.monotonic()
+        report("discovering", 0.45, "Локальный анализ всего стрима (речь, аудио, чат, вебкамера)...")
+        chat_heat = analyze_chat_heatmap(Path(proj["chat_path"]), duration) if proj.get("chat_path") else []
+        events = []
+        local_analysis = analyze_moments(
+            event_sink=events,
+            transcript=transcript,
+            wav_path=audio_path,
+            chat_heatmap=chat_heat,
+            game_hint=proj.get("game_hint", "auto"),
+            llm_cfg=None,  # Strict 0 API calls in Stage 1!
+            min_clip_sec=18.0,
+            max_clip_sec=55.0,
+            video_path=video_path,
+            auto_count=False,
+            top_k=max(max_candidates, 12),
+            free_only=True,
+            cancel_event=cancel_event,
         )
-        store.update_project(project_id, transcript_path=str(proj_dir / "transcript.json"))
-    stage_timings["transcribe_ms"] = round((time.monotonic() - t0) * 1000)
-    tr_segments = transcript.get("segments") or []
+        raw_candidates = local_analysis.get("moments") or []
 
-    # --- Stage 1b: Local Multi-Signal Discovery & Webcam Detection (0 API calls!) ---
-    t0 = time.monotonic()
-    report("discovering", 0.45, "Локальный анализ всего стрима (речь, аудио, чат, вебкамера)...")
-    chat_heat = analyze_chat_heatmap(Path(proj["chat_path"]), duration) if proj.get("chat_path") else []
-    local_analysis = analyze_moments(
-        transcript=transcript,
-        wav_path=audio_path,
-        chat_heatmap=chat_heat,
-        game_hint=proj.get("game_hint", "auto"),
-        llm_cfg=None,  # Strict 0 API calls in Stage 1!
-        min_clip_sec=18.0,
-        max_clip_sec=55.0,
-        video_path=video_path,
-        auto_count=False,
-        top_k=max(max_candidates, 12),
-        free_only=True,
-        cancel_event=cancel_event,
-    )
-    raw_candidates = local_analysis.get("moments") or []
+        from ..native.bridge import atomic
+        atomic(media.local(proj_dir / "timeline_events.json"),json.dumps(events,ensure_ascii=False).encode())
+        webcam_info = local_analysis.get("webcam_info") or {"has_webcam":False}
 
-    # Webcam detection (MediaPipe liveness check on actual frames)
-    webcam_info: dict[str, Any] = {"has_webcam": False, "cam_crop": None}
-    try:
-        wc = detect_stream_webcam(video_path)
-        if wc and wc.get("has_webcam") and wc.get("cam_crop"):
-            crop = wc["cam_crop"]
-            if all(k in crop for k in ("x", "y", "w", "h")) and crop["w"] > 0.2 and crop["h"] > 0.2:
-                webcam_info = {"has_webcam": True, "cam_crop": {k: round(float(crop[k]), 4) for k in ("x", "y", "w", "h")}}
-    except Exception:
-        pass
+    source_key = stream.signature if stream else cm.digest([str(video_path),video_path.stat().st_size,video_path.stat().st_mtime_ns])
+    if cp.setdefault("source_key",source_key) != source_key:
+        raise RuntimeError("Изменился исходник")
+    persist()
 
     # Normalize & snap candidate bounds to ASR sentence boundaries
     candidates: list[dict[str, Any]] = []
@@ -523,7 +556,15 @@ def run_clipmaster_stream_pipeline(
     modalities_used = {"text": False, "images": False, "audio": False, "video": False}
     rejected_candidates: list[dict[str, Any]] = []
 
-    if candidates:
+    provider_key = [ai_provider_name,ai_model_name,settings.get("ai_base_url")]
+    if cp.setdefault("provider",provider_key) != provider_key and consent_cloud_text:
+        raise RuntimeError("Настройки провайдера изменились. Возобновление с другой моделью запрещено.")
+    if "ranking" in cp:
+        candidates = cp["ranking"]
+        ai_mode_used = cp["ai_mode"]
+        modalities_used = cp["modalities"]
+        rejected_candidates = cp["rejected"]
+    elif candidates:
         client = None
         mcaps = {"text": False, "images": False, "audio": False, "video": False}
         can_use_ai = (
@@ -543,7 +584,7 @@ def run_clipmaster_stream_pipeline(
                     include_audio=False,
                     max_calls=2,
                 )
-                client, _, mcaps = cm_ai.provider_with_caps(api, dummy_req)
+                client, limit, mcaps = cm_ai.provider_with_caps(api, dummy_req)
             except Exception as exc:
                 errors.append(f"ai_provider_unavailable:{getattr(exc, 'code', type(exc).__name__)}")
                 client = None
@@ -557,15 +598,8 @@ def run_clipmaster_stream_pipeline(
                 has_images=bool(sheet_b64),
             )
             try:
-                api_calls += 1
-                resp = client.chat(
-                    prompt,
-                    temperature=0.15,
-                    max_tokens=3072,
-                    images_b64=[sheet_b64] if sheet_b64 else None,
-                    use_cache=True,
-                    json_mode=True,
-                )
+                resp = cm_ai.rank_batch(client,prompt,sheet_b64,limit,cp,persist,cancel_event,
+                                        lambda msg:report("ranking",.58,msg))
                 ai_mode_used = f"{ai_provider_name}:{ai_model_name}"
                 modalities_used = {"text": True, "images": bool(sheet_b64), "audio": False, "video": False}
                 if isinstance(resp.get("usage"), dict):
@@ -617,8 +651,17 @@ def run_clipmaster_stream_pipeline(
                         "subtitle_preset": str(ev.get("subtitle_preset") or ""),
                     })
                 candidates = evaluated
+            except (JobCancelledError,cm_ai.RetryLater):
+                raise
             except Exception as exc:
                 errors.append(f"ai_ranking_error:{type(exc).__name__}")
+                ai_mode_used = "local_deterministic"
+    for candidate in candidates:
+        candidate.pop("_tile",None)
+        candidate.pop("_camera",None)
+    api_calls = cp.get("requests",0)
+    cp.update(ranking=candidates,ai_mode=ai_mode_used,modalities=modalities_used,rejected=rejected_candidates)
+    persist()
 
     # Cross-stream deduplication
     ranked_candidates, dup_rejected = _deduplicate_candidates(candidates)
@@ -632,171 +675,219 @@ def run_clipmaster_stream_pipeline(
     # --- Stage 3 & 4: Professional ClipPlan, NVENC Render, Visual QC & Bounded Self-Correction ---
     t0 = time.monotonic()
     clips_out: list[dict[str, Any]] = []
-    webcam_status = "present" if webcam_info["has_webcam"] else "absent"
-    cam1_crop = webcam_info.get("cam_crop")
+    completed = cp.setdefault("outputs", {})
 
     for idx, cand in enumerate(selected):
         check_cancelled(cancel_event)
         base_pct = 0.65 + (0.32 * idx / max(1, len(selected)))
+        old = completed.get(str(idx))
+        if old:
+            existing = store.get_clip(old["clip_id"])
+            require(existing and existing["project_id"]==project_id and
+                    (not auto_render or Path(existing["export_path"] or "").is_file()), "missing_output")
+            clips_out.append(old)
+            continue
+        guard(cancel_event,lambda msg:report("waiting",base_pct,msg))
         report("editing", base_pct, f"ClipMaster монтаж клипа {idx + 1}/{len(selected)}: {cand.get('title', '')[:40]}...")
 
-        meta = generate_clip_metadata(cand.get("title", f"Clip {idx + 1}"), cand.get("text", ""), proj.get("game_hint", "auto"))
-        created = editing.operate(
-            store, proj, None, "create_clip",
-            dict(project_id=project_id, title=meta["title"], start=cand["start"], end=cand["end"]),
-            lambda: transcript,
-        )
-        clip_id = created["clip_id"]
-        ver = created["version"]
-
-        if webcam_status == "present" and cam1_crop:
-            res_cam = editing.operate(
-                store, proj, store.get_clip(clip_id), "set_camera_crop",
-                dict(clip_id=clip_id, expected_version=ver, camera=1, crop=cam1_crop),
-                lambda: transcript,
-            )
-            ver = res_cam["version"]
-
-        win_sec = max(1, min(120, int(round(cand["end"] - cand["start"]))))
-        sel_obj = Selection(
-            project_id=project_id,
-            clip_id=clip_id,
-            operation="plan",
-            start_ms=int(round(cand["start"] * 1000)),
-            seconds=win_sec,
-            aspect=aspect,  # type: ignore[arg-type]
-            comedy=True,
-            captions=enable_captions,
-            motion=enable_motion,
-            brand=enable_brand,
-            webcam=webcam_status,  # type: ignore[arg-type]
-        ).model_dump()
-
-        packet = cm.context(service, sel_obj)
-        clip_plan = _build_clipmaster_plan_for_candidate(
-            packet,
-            cand,
-            aspect=aspect,
-            webcam_status=webcam_status,
-            cam1_crop=cam1_crop,
-            enable_captions=enable_captions,
-            enable_sfx=enable_sfx,
-            enable_brand=enable_brand,
-            enable_motion=enable_motion,
-            enable_dynamic_framing=enable_dynamic_framing,
-        )
-        proposal = {
-            "selection": sel_obj,
-            "snapshot": packet["snapshot"],
-            "idempotency_key": f"{run_id}_clip_{idx}",
-            "clip_plan": clip_plan,
-        }
-        applied = cm.apply(
-            service,
-            dict(clip_id=clip_id, expected_version=ver, clipmaster=proposal),
-            actor="desktop_clipmaster",
-            authorize=lambda: None,
-        )
-        ver = applied["version"]
-
-        clip_record: dict[str, Any] = {
-            "clip_id": clip_id,
-            "title": meta["title"],
-            "start": cand["start"],
-            "end": cand["end"],
-            "aspect": aspect,
-            "layout": clip_plan["layout"],
-            "category": cand.get("category", "funny_dialogue"),
-            "axes": cand.get("axes"),
-            "version": ver,
-            "export_path": None,
-            "qc": None,
-            "sync": None,
-            "self_corrections": [],
-            "status": "planned",
-        }
-
-        if auto_render:
-            out_dir = EXPORTS_DIR / project_id
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_mp4 = out_dir / f"{clip_id}_{aspect.replace(':', 'x')}.mp4"
-            iterations = 0
-            qc_res: dict[str, Any] = {}
-            sync_res: dict[str, Any] | None = None
-
-            while True:
-                check_cancelled(cancel_event)
-                cur_clip = store.get_clip(clip_id)
-                cur_plan = editing.read_plan(cur_clip)
-                r_args = editing.render_args(cur_plan, transcript)
-                report("rendering", base_pct + 0.08, f"NVENC рендер клипа {idx + 1}/{len(selected)} (попытка {iterations + 1})...")
-                render_info = render_clip(
-                    video_path=video_path,
-                    out_mp4=out_mp4,
-                    use_nvenc=bool(settings.get("use_nvenc", True)),
-                    game_hint=str(proj.get("game_hint", "auto")),
-                    clip_title=meta["title"],
-                    cancel_event=cancel_event,
-                    **r_args,
+        offset, source_context = (stream.selected(cand["start"],cand["end"]+1,base_pct) if stream
+                                  else (0,nullcontext(video_path)))
+        with source_context as video_path:
+            meta = generate_clip_metadata(cand.get("title", f"Clip {idx + 1}"), cand.get("text", ""), proj.get("game_hint", "auto"))
+            desktop_source = None
+            if stream:
+                desktop_source = (video_path,offset,stream.signature)
+            elif proj.get("platform") == "local":
+                desktop_source = (video_path,0,None)
+            from ..video.face_tracker import detect_face_track
+            face = detect_face_track(video_path,cand["start"]-offset,cand["end"]-offset,sample_fps=1.2)
+            crop = face.get("cam1_crop") or face.get("cam_crop")
+            cam1_crop = ({k:crop[k] for k in ("x","y","w","h")} if face.get("is_real_webcam")
+                         and crop and min(crop.get("w",0),crop.get("h",0))>.2 else None)
+            webcam_status = "present" if cam1_crop else "unknown"
+            target = cp.get("target")
+            if not target:
+                from ..core.jobs import _connect
+                receipt = (cm.digest(["auto",run_id,idx]),cm.digest([project_id,cand]),{"project_id":project_id})
+                with _connect(store.db_path) as db:
+                    previous = db.execute("SELECT result FROM clipmaster_edits WHERE key=?",(receipt[0],)).fetchone()
+                created = json.loads(previous[0]) if previous else editing.operate(
+                    store, proj, None, "create_clip",
+                    dict(project_id=project_id, title=meta["title"], start=cand["start"], end=cand["end"]),
+                    lambda: transcript, receipt=receipt,
                 )
-                report("qc", base_pct + 0.16, f"Visual QC 2.1 + проверка синхронизации клипа {idx + 1}/{len(selected)}...")
-                qc_res = render_info.get("qc") or run_visual_qc_v2(
-                    out_mp4,
-                    expected_w=int(render_info.get("width") or 1080),
-                    expected_h=int(render_info.get("height") or 1920),
-                    planned_dur=editing.duration(cur_plan["segments"]),
+                target = cp["target"] = created["clip_id"]
+                persist()
+            clip_id = target
+            current = store.get_clip(clip_id)
+            require(current and current["project_id"] == project_id, "missing_target")
+            ver = editing.version(current)
+            if webcam_status == "present" and cam1_crop and ver==1:
+                res_cam = editing.operate(
+                    store, proj, store.get_clip(clip_id), "set_camera_crop",
+                    dict(clip_id=clip_id, expected_version=ver, camera=1, crop=cam1_crop),
+                    lambda: transcript,
                 )
-                ass_path = Path(render_info["ass_path"]) if render_info.get("ass_path") and Path(render_info["ass_path"]).exists() else None
-                sync_res = verify_audio_subtitle_sync(out_mp4, ass_path) if ass_path else None
+                ver = res_cam["version"]
 
-                needs_fix = (
-                    not qc_res.get("ok")
-                    or int(qc_res.get("score") or 0) < 82
-                    or (isinstance(sync_res, dict) and sync_res.get("available") and float(sync_res.get("sync_score") or 100) < 70)
-                )
-                if not needs_fix or iterations >= min(2, max_qc_iterations):
-                    break
-
-                corr = cm.post_render_self_correct(
-                    service, clip_id, qc_res, sync_report=sync_res, max_iterations=min(2, max_qc_iterations)
-                )
-                clip_record["self_corrections"].append(corr)
-                if not corr.get("corrected"):
-                    break
-                iterations += 1
-                ver = corr.get("new_version", ver)
-
-            thumb_path = out_dir / f"{clip_id}.jpg"
-            try:
-                generate_clip_thumbnail(out_mp4, min(1.5, max(0.2, (cand["end"] - cand["start"]) * 0.25)), meta["title"], thumb_path)
-            except Exception:
-                thumb_path = None  # type: ignore[assignment]
-
-            cur_clip = store.get_clip(clip_id)
-            store.save_clip(
+            # Shift the integer-second context back when possible to avoid bisecting the next utterance.
+            win_sec = max(1, min(120, math.ceil(cand["end"] - cand["start"])))
+            proposed = max(0,cand["end"]-win_sec)
+            if not any(seg["start"] < proposed < seg["end"] for seg in tr_segments):
+                cand = dict(cand,start=proposed)
+            sel_obj = Selection(
                 project_id=project_id,
                 clip_id=clip_id,
-                title=meta["title"],
-                description=meta["description"],
-                start_time=cand["start"],
-                end_time=cand["end"],
-                score=float(cand.get("cm_score", 70.0)),
-                reasons=cand.get("reasons") or [cand.get("reason", "ClipMaster")],
-                aspect=aspect,
-                layout=editing.read_plan(cur_clip)["layout"],
-                timeline=cur_clip["timeline"],
-                export_path=str(out_mp4),
-                thumbnail_path=str(thumb_path) if thumb_path else None,
-                expected_version=editing.version(cur_clip),
-            )
-            clip_record.update(
-                version=editing.version(cur_clip),
-                export_path=str(out_mp4),
-                qc=qc_res,
-                sync=sync_res,
-                status="completed" if qc_res.get("ok") else "needs_review",
-            )
-        clips_out.append(clip_record)
+                operation="plan",
+                start_ms=int(round(cand["start"] * 1000)),
+                seconds=win_sec,
+                aspect=aspect,  # type: ignore[arg-type]
+                comedy=True,
+                captions=enable_captions,
+                motion=enable_motion,
+                brand=enable_brand,
+                webcam=webcam_status,  # type: ignore[arg-type]
+            ).model_dump()
+
+            audit = current["timeline"].get("native_clipmaster")
+            if audit:
+                require(audit["source_stamp"]==cm.context(service,sel_obj,desktop_source=desktop_source)["source_stamp"],
+                        "source_changed")
+                clip_plan = audit["plan"]
+            else:
+                packet = cm.context(service, sel_obj, desktop_source=desktop_source)
+                clip_plan = _build_clipmaster_plan_for_candidate(
+                    packet,
+                    cand,
+                    aspect=aspect,
+                    webcam_status=webcam_status,
+                    cam1_crop=cam1_crop,
+                    enable_captions=enable_captions,
+                    enable_sfx=enable_sfx,
+                    enable_brand=enable_brand,
+                    enable_motion=enable_motion,
+                    enable_dynamic_framing=enable_dynamic_framing,
+                )
+                proposal = {
+                    "selection": sel_obj,
+                    "snapshot": packet["snapshot"],
+                    "idempotency_key": f"{run_id}_clip_{idx}",
+                    "clip_plan": clip_plan,
+                }
+                applied = cm.apply(
+                    service,
+                    dict(clip_id=clip_id, expected_version=ver, clipmaster=proposal),
+                    actor="desktop_clipmaster",
+                    authorize=lambda: None,
+                    desktop_source=desktop_source,
+                )
+                ver = applied["version"]
+
+            clip_record: dict[str, Any] = {
+                "clip_id": clip_id,
+                "title": meta["title"],
+                "start": cand["start"],
+                "end": cand["end"],
+                "aspect": aspect,
+                "layout": clip_plan["layout"],
+                "category": cand.get("category", "funny_dialogue"),
+                "axes": cand.get("axes"),
+                "version": ver,
+                "export_path": None,
+                "qc": None,
+                "sync": None,
+                "self_corrections": [],
+                "status": "planned",
+            }
+
+            if auto_render:
+                out_dir = EXPORTS_DIR / project_id
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_mp4 = out_dir / f"{clip_id}_{aspect.replace(':', 'x')}.mp4"
+                iterations = 0
+                qc_res: dict[str, Any] = {}
+                sync_res: dict[str, Any] | None = None
+
+                while True:
+                    check_cancelled(cancel_event)
+                    cur_clip = store.get_clip(clip_id)
+                    cur_plan = editing.read_plan(cur_clip)
+                    r_args = editing.render_args(cur_plan, transcript)
+                    if stream:
+                        r_args["source_segments"] = [dict(start=s["start"]-offset,end=s["end"]-offset)
+                                                     for s in r_args["source_segments"]]
+                        require(all(s["start"]>=0 for s in r_args["source_segments"]), "source_range_conflict")
+                    report("rendering", base_pct + 0.12/len(selected), f"NVENC рендер клипа {idx + 1}/{len(selected)} (попытка {iterations + 1})...")
+                    render_info = render_clip(
+                        video_path=video_path,
+                        out_mp4=out_mp4,
+                        use_nvenc=bool(settings.get("use_nvenc", True)),
+                        game_hint=str(proj.get("game_hint", "auto")),
+                        clip_title=meta["title"],
+                        cancel_event=cancel_event,
+                        **r_args,
+                    )
+                    report("qc", base_pct + 0.25/len(selected), f"Visual QC 2.1 + проверка синхронизации клипа {idx + 1}/{len(selected)}...")
+                    qc_res = render_info.get("qc") or run_visual_qc_v2(
+                        out_mp4,
+                        expected_w=int(render_info.get("width") or 1080),
+                        expected_h=int(render_info.get("height") or 1920),
+                        planned_dur=editing.duration(cur_plan["segments"]),
+                    )
+                    ass_path = Path(render_info["ass_path"]) if render_info.get("ass_path") and Path(render_info["ass_path"]).exists() else None
+                    sync_res = verify_audio_subtitle_sync(out_mp4, ass_path) if ass_path else None
+
+                    needs_fix = (
+                        not qc_res.get("ok")
+                        or int(qc_res.get("score") or 0) < 82
+                        or (isinstance(sync_res, dict) and sync_res.get("available") and float(sync_res.get("sync_score") or 100) < 70)
+                    )
+                    if not needs_fix or iterations >= min(2, max_qc_iterations):
+                        break
+
+                    corr = cm.post_render_self_correct(
+                        service, clip_id, qc_res, sync_report=sync_res, max_iterations=min(2, max_qc_iterations)
+                    )
+                    clip_record["self_corrections"].append(corr)
+                    if not corr.get("corrected"):
+                        break
+                    iterations += 1
+                    ver = corr.get("new_version", ver)
+
+                thumb_path = out_dir / f"{clip_id}.jpg"
+                try:
+                    generate_clip_thumbnail(out_mp4, min(1.5, max(0.2, (cand["end"] - cand["start"]) * 0.25)), meta["title"], thumb_path)
+                except Exception:
+                    thumb_path = None  # type: ignore[assignment]
+
+                cur_clip = store.get_clip(clip_id)
+                store.save_clip(
+                    project_id=project_id,
+                    clip_id=clip_id,
+                    title=meta["title"],
+                    description=meta["description"],
+                    start_time=cand["start"],
+                    end_time=cand["end"],
+                    score=float(cand.get("cm_score", 70.0)),
+                    reasons=cand.get("reasons") or [cand.get("reason", "ClipMaster")],
+                    aspect=aspect,
+                    layout=editing.read_plan(cur_clip)["layout"],
+                    timeline=cur_clip["timeline"],
+                    export_path=str(out_mp4),
+                    thumbnail_path=str(thumb_path) if thumb_path else None,
+                    expected_version=editing.version(cur_clip),
+                )
+                clip_record.update(
+                    version=editing.version(cur_clip),
+                    export_path=str(out_mp4),
+                    qc=qc_res,
+                    sync=sync_res,
+                    status="completed" if qc_res.get("ok") else "needs_review",
+                )
+            clips_out.append(clip_record)
+            completed[str(idx)] = clip_record
+            cp.pop("target",None)
+            persist()
 
     stage_timings["edit_render_qc_ms"] = round((time.monotonic() - t0) * 1000)
     total_ms = round((time.monotonic() - t_start) * 1000)
@@ -805,7 +896,7 @@ def run_clipmaster_stream_pipeline(
     return {
         "run_id": run_id,
         "project_id": project_id,
-        "skill_version": cm.skill()["version"],
+        "skill_version": cm.skill({})["version"],
         "skill_hash": cm.TRUST,
         "ai_mode": ai_mode_used,
         "modalities": modalities_used,

@@ -783,6 +783,7 @@ def analyze_moments(
         "quota_exhausted": quota_exhausted,
         "quota_notice": quota_notice,
         "acoustic_backend": acoustic_backend,
+        "webcam_info": webcam_info,
         "has_webcam": bool(webcam_info["has_webcam"]),
         "chat_sparse": chat_sparse,
         "engine_version": engine_mode,

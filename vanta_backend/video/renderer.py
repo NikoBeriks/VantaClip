@@ -446,16 +446,23 @@ def render_clip(
     work_dir = out_mp4.parent / f".work_{out_mp4.stem}"
     work_dir.mkdir(parents=True, exist_ok=True)
     check_cancelled(cancel_event)
-    if source_segments:
+    # For one contiguous range keep captions on the output clock, and seek the
+    # original directly for visual analysis and final encoding. This avoids an
+    # intermediate H.264 + AAC generation and a second decode.
+    from ..core.resources import guard
+    guard(cancel_event)
+    direct = bool(source_segments and len(source_segments)==1 and not remove_silence and not cut_ranges)
+    offset = source_segments[0]["start"] if direct else 0.
+    if source_segments and not direct:
         assembled = work_dir / "trimmed.mp4"
         _assemble_segments(video_path, source_segments, assembled, cancel_event=cancel_event)
         video_path = assembled
 
     # Real webcam detection (MediaPipe BlazeFace + liveness check) + Adaptive Smart Framing
     check_cancelled(cancel_event)
-    face_info = detect_face_track(video_path, start_sec, end_sec, sample_fps=1.2)
+    face_info = detect_face_track(video_path, start_sec+offset, end_sec+offset, sample_fps=1.2)
     check_cancelled(cancel_event)
-    framing_plan = analyze_scene_framing(video_path, start_sec, end_sec, game_hint=game_hint, face_info=face_info)
+    framing_plan = analyze_scene_framing(video_path, start_sec+offset, end_sec+offset, game_hint=game_hint, face_info=face_info)
     has_real_cam = bool(face_info.get("is_real_webcam")) or (cam1_crop is not None)
     if source_segments:
         if layout in ("circle_cam", "top_cam", "bottom_cam", "fixed_split", "dual_cam") and not has_real_cam:
@@ -488,11 +495,18 @@ def render_clip(
     elif composition_segments and len(composition_segments) >= 2:
         dyn_comp_info = {"enabled": True, "segments": composition_segments, "reason": "explicit_segments"}
     elif (enable_dynamic_composition or (str(layout).lower() == "auto" and not force_layout)) and not has_real_cam and aspect == "9:16":
+        visual_transcript = transcript
+        if direct:
+            from copy import deepcopy
+            from ..ingest.stream import shift
+            visual_transcript = deepcopy(transcript)
+            for segment in visual_transcript.get("segments",[]):
+                shift(segment,offset)
         dyn_comp_info = analyze_intra_clip_segments(
             video_path,
-            start_sec,
-            end_sec,
-            transcript=transcript,
+            start_sec+offset,
+            end_sec+offset,
+            transcript=visual_transcript,
             game_hint=game_hint,
             face_info=face_info,
         )
@@ -593,7 +607,7 @@ def render_clip(
             if res_trim.returncode != 0:
                 raise RuntimeError(f"FFmpeg concat trim failed ({res_trim.returncode}): {str(res_trim.stderr)[-500:]}")
 
-        trimmed_info = probe_media(trimmed_src)
+        trimmed_info = {"duration":dur} if direct else probe_media(trimmed_src)
         trimmed_dur = max(1.0, float(trimmed_info.get("duration") or dur))
 
         # Step 2: Compute exact Layout Studio geometry with Adaptive Smart Framing
@@ -650,7 +664,8 @@ def render_clip(
             )
 
         # Step 4: Assemble FFmpeg inputs & unified filtergraph
-        cmd = ["ffmpeg", "-y", "-i", str(trimmed_src)]
+        seek = ["-ss",f"{offset:.6f}","-t",f"{dur:.6f}"] if direct else []
+        cmd = ["ffmpeg","-nostdin","-y",*seek,"-i",str(trimmed_src)]
         next_input_idx = 1
 
         use_pan = bool(enable_dynamic_pan and framing_plan.get("dynamic_pan"))
@@ -802,7 +817,7 @@ def render_clip(
             fc_parts[-1] = f"[0:a]{a_prep}[aout]"
 
         hw = get_system_status()
-        encoder = "h264_nvenc" if (use_nvenc and hw.gpu.nvenc_h264) else "libx264"
+        encoder = "h264_nvenc" if (use_nvenc and hw.gpu.nvenc_h264 and hw.gpu.vram_free_mb>=512) else "libx264"
         enc_args = (
             ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-b:v", "8M", "-maxrate", "12M"]
             if encoder == "h264_nvenc"
@@ -844,6 +859,13 @@ def render_clip(
         tmp_mp4.unlink(missing_ok=True)
         try:
             proc = run_cancellable_subprocess(cmd, cancel_event=cancel_event, cwd=str(work_dir))
+            if proc.returncode and encoder == "h264_nvenc":
+                check_cancelled(cancel_event)
+                tmp_mp4.unlink(missing_ok=True)
+                pos = cmd.index("-c:v")
+                encoder = "libx264"
+                cmd[pos:pos+len(enc_args)] = ["-c:v","libx264","-preset","fast","-crf","20"]
+                proc = run_cancellable_subprocess(cmd,cancel_event=cancel_event,cwd=str(work_dir))
             if proc.returncode != 0:
                 raise RuntimeError(f"FFmpeg render failed ({proc.returncode}): {str(proc.stderr)[-700:]}")
             os.replace(tmp_mp4, out_mp4)
@@ -864,6 +886,8 @@ def render_clip(
         last_meta = {
             "export_path": str(out_mp4),
             "encoder": encoder,
+            "direct_seek": direct,
+            "ass_path": str(ass_path) if add_subtitles and sub_metrics and ass_path.is_file() else None,
             "aspect": aspect,
             "layout": cur_layout,
             "geometry": geometry,

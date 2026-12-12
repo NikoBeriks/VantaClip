@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from ..native import bridge, editing, gateway
-from .clipmaster import cancel_auto_job as cancel_clipmaster_auto_job, router as clipmaster_router
+from .clipmaster import schedule_auto, cancel_auto_job as cancel_clipmaster_auto_job, router as clipmaster_router
 from ..native.contract import Fault
 from fastapi.responses import Response
 from .library import router as library_router, restoring, start_restore
@@ -142,6 +142,7 @@ def load_settings() -> dict[str, Any]:
                 cfg.update(json.loads(SETTINGS_PATH.read_text(encoding="utf-8")))
             except Exception:
                 pass
+        cfg["free_only"] = True
         return cfg
 
 
@@ -154,7 +155,12 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
         cfg.update({k: v for k, v in patch.items() if v is not None})
-        SETTINGS_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        cfg["free_only"] = True
+        if cfg.get("performance_mode") not in ("max","balanced","background","eco"):
+            raise HTTPException(422,"Неизвестный режим")
+        if type(cfg.get("stream_cache_mb")) is not int or not 128 <= cfg["stream_cache_mb"] <= 4096:
+            raise HTTPException(422,"Лимит кэша от 128 до 4096 МиБ")
+        bridge.atomic(SETTINGS_PATH,json.dumps(cfg,ensure_ascii=False,indent=2).encode())
         return cfg
 
 
@@ -163,8 +169,6 @@ def _build_llm_cfg(settings: dict[str, Any]) -> LLMConfig:
     defaults = PROVIDER_DEFAULTS.get(prov, PROVIDER_DEFAULTS["gemini"])
     model = settings.get("ai_model") or defaults["default_model"]
     free_only = bool(settings.get("free_only", True))
-    if prov == "gemini" and free_only and model in GEMINI_DEPRECATED_FREE_MODELS:
-        model = PROVIDER_DEFAULTS["gemini"]["default_model"]
     return LLMConfig(
         mode=settings.get("ai_mode", "hybrid"),
         provider=prov,
@@ -683,6 +687,8 @@ def resume_job_ep(job_id: str) -> dict[str, Any]:
         raise HTTPException(404, "Job not found")
     if job["status"] not in ("interrupted", "failed", "paused"):
         raise HTTPException(409, "Недоступно для этого состояния")
+    if job["kind"] == "clipmaster_auto":
+        return schedule_auto(app.state.gateway.service,job_id)
     if job["kind"] == "restore":
         store.update_job(job_id, status="queued", error=None)
         start_restore(app.state.gateway.service, job_id)
@@ -699,7 +705,9 @@ def pause_job_ep(job_id: str) -> dict[str, Any]:
         return native_control("pause_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
-    store.update_job(job_id, status="paused", message="Задача на паузе")
+    if job["kind"] != "clipmaster_auto" or not cancel_clipmaster_auto_job(job_id,pause=True):
+        raise HTTPException(409,"Приостановка недоступна на этом этапе")
+    store.update_job(job_id,message="Завершаем текущую операцию для паузы")
     return {"ok": True, "job": store.get_job(job_id)}
 
 
@@ -710,6 +718,8 @@ def cancel_job_ep(job_id: str) -> dict[str, Any]:
         return native_control("cancel_job", job_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    if job["status"] in ("completed","cancelled"):
+        raise HTTPException(409,"Задание уже завершено")
     if job["kind"] == "restore" and job_id in restoring:
         restoring[job_id].set()
     if job["kind"] == "clipmaster_auto":

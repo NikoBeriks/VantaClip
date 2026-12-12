@@ -5,6 +5,9 @@ response caching, quota tracking, DPAPI secret redaction, and multimodal vision 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
+from email.utils import parsedate_to_datetime
 import json
 import threading
 import time
@@ -227,7 +230,18 @@ def _is_openrouter_model_verified_free(model_obj: dict[str, Any]) -> bool:
     out_mods = arch.get("output_modalities") or ["text"]
     if "text" not in out_mods:
         return False
-    return mid.endswith(":free") or mid == "openrouter/free"
+    try:
+        return mid.endswith(":free") and all(float(v)==0 for v in pricing.values())
+    except (ValueError,TypeError):
+        return False
+
+
+def unbilled_key_verified(key):
+    # A model listing says nothing about account billing. Require an operator-verified,
+    # session-scoped fingerprint of a project key with billing disabled.
+    assertion = os.environ.get("VANTA_GEMINI_UNBILLED_KEY_SHA256","")
+    return bool(key and assertion.isascii() and hmac.compare_digest(
+        hashlib.sha256(key.encode()).hexdigest(), assertion.lower()))
 
 
 class UnifiedLLMClient:
@@ -253,9 +267,16 @@ class UnifiedLLMClient:
     def is_available(self) -> tuple[bool, str]:
         prov = self.cfg.provider
         kind = PROVIDER_DEFAULTS.get(prov, {}).get("kind", "custom")
+        if prov not in ("ollama","lmstudio","gemini","openrouter") or (
+                self.cfg.base_url.rstrip("/") != PROVIDER_DEFAULTS[prov]["base_url"].rstrip("/")):
+            return False, "Провайдер или адрес не разрешён в Free Only"
+        if prov == "gemini" and not unbilled_key_verified(self._get_api_key()):
+            return False, "Для ключа Gemini не подтверждено отключение оплаты"
+        if prov == "openrouter" and not self.cfg.model.endswith(":free"):
+            return False, "Выберите конкретную бесплатную модель"
         if self.cfg.mode == "local" and kind != "local":
             return False, f"Провайдер '{prov}' отключён в локальном режиме ('local')."
-        if self.cfg.free_only:
+        if kind != "local":
             if kind == "cloud_paid":
                 return False, f"Провайдер '{prov}' заблокирован в режиме Free Only (нулевой бюджет платных API)."
             if prov == "gemini" and not _is_gemini_model_verified_free(self.cfg.model):
@@ -283,8 +304,10 @@ class UnifiedLLMClient:
 
     def list_models(self, free_only: bool | None = None) -> dict[str, Any]:
         """Discover real available models via official provider APIs without spending paid credits."""
-        enforce_free = self.cfg.free_only if free_only is None else free_only
+        enforce_free = True
         prov = self.cfg.provider
+        if prov not in PROVIDER_DEFAULTS or self.cfg.base_url.rstrip("/") != PROVIDER_DEFAULTS[prov]["base_url"].rstrip("/"):
+            return {"ok":False,"live":False,"models":[],"error":"Нестандартный адрес заблокирован"}
         api_key = self._get_api_key()
         curated: dict[str, list[str]] = {
             "ollama": ["qwen2.5:7b", "llama3.1:8b", "mistral:7b", "gemma2:9b"],
@@ -466,6 +489,13 @@ class UnifiedLLMClient:
         prov = self.cfg.provider
         api_key = self._get_api_key()
 
+        if prov in ("gemini","openrouter"):
+            if prov == "gemini" and not unbilled_key_verified(api_key):
+                raise RuntimeError("unverified_billing")
+            if not self.cfg.strict_route:
+                catalog = self.list_models(free_only=True)
+                if not catalog.get("live") or not catalog.get("free_verified") or self.cfg.model not in catalog.get("models",[]):
+                    raise RuntimeError("unverified_free")
         # Check response cache first (saves free quota tokens & requests)
         ckey = (
             _cache_key(prov, self.cfg.model, messages, images_b64, temperature)
@@ -524,8 +554,11 @@ class UnifiedLLMClient:
                 retry_hdr = exc.response.headers.get("Retry-After", "60")
                 try:
                     retry_s = int(float(retry_hdr))
-                except Exception:
-                    retry_s = 60
+                except (ValueError,TypeError,OverflowError):
+                    try:
+                        retry_s = max(1,int(parsedate_to_datetime(retry_hdr).timestamp()-time.time())+1)
+                    except (ValueError,TypeError,OverflowError):
+                        retry_s = 60
                 _mark_quota_exhausted(prov, self.cfg.model, retry_s)
                 raise QuotaExhaustedError(
                     prov,
@@ -537,6 +570,10 @@ class UnifiedLLMClient:
                 raise
             safe_msg = redact_secret(str(exc), api_key)
             raise RuntimeError(f"LLM call failed ({prov}): {safe_msg}") from None
+        except (httpx.TransportError,ValueError) as exc:
+            if self.cfg.strict_route:
+                raise
+            raise RuntimeError(type(exc).__name__) from None
         except Exception as exc:
             safe_msg = redact_secret(str(exc), api_key)
             raise RuntimeError(f"LLM call failed ({prov}): {safe_msg}") from None
@@ -576,7 +613,7 @@ class UnifiedLLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        if self.cfg.strict_route and self.cfg.provider == "openrouter":
+        if self.cfg.provider == "openrouter":
             payload["provider"] = {"allow_fallbacks": False, "max_price": {"prompt": 0, "completion": 0}}
         if json_mode and not tools:
             payload["response_format"] = {"type": "json_object"}
@@ -588,7 +625,7 @@ class UnifiedLLMClient:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-        if self.cfg.strict_route and data.get("model") != self.cfg.model:
+        if (self.cfg.strict_route or self.cfg.provider == "openrouter") and data.get("model") != self.cfg.model:
             raise RuntimeError("model_mismatch")
 
         choice = data["choices"][0]["message"]

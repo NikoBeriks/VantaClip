@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..config import PROJECTS_DIR, ensure_dirs
+from ..core.resources import limits, guard
 from ..core.jobs import JobCancelledError, check_cancelled, kill_process_tree, run_cancellable_subprocess
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -50,7 +51,7 @@ def probe_media(path: Path) -> dict[str, Any]:
         "-show_streams",
         str(path),
     ]
-    out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    out = subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=30)
     info = json.loads(out)
     duration = float(info.get("format", {}).get("duration", 0.0) or 0.0)
     vstream = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
@@ -284,7 +285,7 @@ def ingest_source(
                 "--no-playlist",
                 "--continue",
                 "--concurrent-fragments",
-                "4",
+                str(limits()[0]),
                 "--newline",
                 "-f",
                 fmt,
@@ -296,7 +297,7 @@ def ingest_source(
             if download_section is not None:
                 s_t, e_t = download_section
                 cmd.extend(["--download-sections", f"*{int(s_t)}-{int(e_t)}"])
-            cmd.append(source)
+            cmd.extend(["--",source])
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -316,6 +317,7 @@ def ingest_source(
             try:
                 for line in proc.stdout:
                     check_cancelled(cancel_event)
+                    guard(cancel_event)
                     m = re.search(r"(\d+(?:\.\d+)?)%", line)
                     if m and progress_cb:
                         pct = min(float(m.group(1)) / 100.0, 1.0)

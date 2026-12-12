@@ -268,6 +268,35 @@ def jpeg(im):
     return base64.b64encode(stream.getvalue()).decode("ascii")
 
 
+def _batch_frames(file, times, until):
+    """Reuse one demuxer and decoder for all seeks, using presentation time for VFR."""
+    import av
+    import math
+    result = {}
+    with av.open(file, mode="r") as source:
+        track = source.streams.video[0]
+        track.thread_count = 2
+        origin = (source.start_time or 0) / 1e6
+        for t in sorted(set(times)):
+            if not math.isfinite(t) or t<0 or time.monotonic()>until:
+                raise ValueError
+            source.seek(int((t+origin)/track.time_base),stream=track,backward=True)
+            for frame in source.decode(track):
+                if time.monotonic()>until:
+                    raise TimeoutError
+                if frame.time is not None and frame.time-origin>=t-.001:
+                    scale = min(480/frame.width,270/frame.height)
+                    w,h = max(1,round(frame.width*scale)),max(1,round(frame.height*scale))
+                    tile = frame.reformat(width=w,height=h,format="rgb24").to_image()
+                    image = Image.new("RGB",(480,270))
+                    image.paste(tile,((480-w)//2,(270-h)//2))
+                    result[t] = image
+                    break
+            if t not in result:
+                raise ValueError
+    return [result[t] for t in times]
+
+
 def frames(path, times, sheet=False):
     require(DECODER.acquire(False), "decoder_busy")
     try:
@@ -275,8 +304,13 @@ def frames(path, times, sheet=False):
         images = []
         # Hold a verified read-shared handle (FILE_SHARE_READ only) during decode to
         # prevent concurrent rename/delete/write swaps while ffmpeg reads the file.
-        with open_verified_readonly(Path(path)):
-            for t in times:
+        with open_verified_readonly(Path(path)) as file:
+            if len(times)>1 and Path(path).suffix.lower()==".mp4":
+                try:
+                    images = _batch_frames(file,times,until)
+                except (ImportError,ValueError,TypeError,AttributeError,OSError,IndexError):
+                    images = []
+            for t in ([] if images else times):
                 raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
                     "-threads", "2", "-ss", f"{t:.4f}", "-i", str(path), "-frames:v", "1",
                     "-vf", "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2",

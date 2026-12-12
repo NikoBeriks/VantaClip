@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import Field, ValidationError
 
-from ..ai.clipmaster import Run
+from ..ai.clipmaster import Run, RetryLater
 from ..ai.clipmaster_pipeline import run_clipmaster_stream_pipeline
 from ..core.jobs import JobCancelledError, _connect
 from ..native import clipmaster as cm, editing
@@ -17,10 +17,17 @@ _AUTO_CANCEL_EVENTS: dict[str, threading.Event] = {}
 _AUTO_LOCK = threading.Lock()
 
 
-def cancel_auto_job(job_id: str) -> bool:
+_PAUSING = set()
+
+
+def cancel_auto_job(job_id: str, pause=False) -> bool:
     with _AUTO_LOCK:
         ev = _AUTO_CANCEL_EVENTS.get(job_id)
         if ev is not None:
+            if pause:
+                _PAUSING.add(job_id)
+            else:
+                _PAUSING.discard(job_id)
             ev.set()
             return True
     return False
@@ -114,6 +121,7 @@ def submit(request: Request, operation: Literal["render_preview", "render_clip",
 
 
 class AutoStreamRequest(Model):
+    mode: Literal["smart", "full"] = "smart"
     project_id: ProjectId | None = None
     source_url: Annotated[str, Field(max_length=512)] | None = None
     aspect: Literal["9:16", "16:9", "1:1"] = "9:16"
@@ -142,56 +150,76 @@ def auto_stream(request: Request, body: AutoStreamRequest):
     if pid:
         proj = store.get_project(pid)
         require(proj, "not_found")
+        with _connect(store.db_path) as db:
+            require(not db.execute("SELECT 1 FROM project_archive WHERE project_id=?", (pid,)).fetchone(),
+                    "archived","Сначала восстановите исходник")
     else:
         proj = store.create_project(title="ClipMaster: " + src_label[:48], source_url=src_label)
         pid = proj["id"]
-    job = store.create_job("clipmaster_auto", src_label, project_id=pid)
-    job_id = job["id"]
+    job = store.create_job("clipmaster_auto", src_label, project_id=pid,
+                           checkpoint={"request": body.model_dump()})
+    return schedule_auto(svc, job["id"])
+
+
+def schedule_auto(svc, job_id):
+    store = svc.store
     cancel_ev = threading.Event()
     with _AUTO_LOCK:
+        job = store.get_job(job_id)
+        if not job or job_id in _AUTO_CANCEL_EVENTS or job["status"] not in ("queued","failed","paused","interrupted"):
+            raise HTTPException(409, "Нельзя возобновить это задание")
+        pid = job["project_id"]
+        cp = job["checkpoint"]
+        if "request" not in cp:
+            raise HTTPException(409,"Старое задание без параметров. Запустите ClipMaster из проекта.")
+        body = AutoStreamRequest.model_validate(cp["request"])
         _AUTO_CANCEL_EVENTS[job_id] = cancel_ev
+        store.update_job(job_id,status="queued",error=None,message="Ожидание рабочего потока")
 
     def _worker():
+        from ..core.jobs import check_cancelled
+        def persist():
+            store.update_job(job_id,checkpoint=cp)
+
+        def progress(stage,pct,msg):
+            check_cancelled(cancel_ev)
+            if "CPU" in msg and "Whisper" in msg:
+                cp["notice"] = "Whisper работает на CPU"
+                persist()
+            store.update_job(job_id,stage=stage,progress=pct,message=msg)
+
         try:
-            store.update_job(job_id, status="running", stage="starting", progress=0.02, message="Запуск ClipMaster 1.3...")
-            res = run_clipmaster_stream_pipeline(
-                svc,
-                project_id=pid,
-                source_url=None if body.project_id else src_label,
-                aspect=body.aspect,
-                max_clips=body.max_clips,
-                max_candidates=body.max_candidates,
-                consent_cloud_text=body.consent_cloud_text,
-                consent_cloud_media=body.consent_cloud_media,
-                enable_captions=body.enable_captions,
-                enable_sfx=body.enable_sfx,
-                enable_brand=body.enable_brand,
-                enable_motion=body.enable_motion,
-                enable_dynamic_framing=body.enable_dynamic_framing,
-                auto_render=body.auto_render,
-                max_qc_iterations=body.max_qc_iterations,
-                progress_cb=lambda st, p, msg: store.update_job(job_id, stage=st, progress=p, message=msg),
-                cancel_event=cancel_ev,
-            )
-            store.update_job(
-                job_id,
-                project_id=res["project_id"],
-                status="completed",
-                stage="done",
-                progress=1.0,
-                message=f"ClipMaster готов: {len(res['clips'])} клипов ({res['ai_mode']})",
-                checkpoint={"clipmaster_result": res},
-            )
+            check_cancelled(cancel_ev)
+            store.update_job(job_id,status="running",stage="starting",progress=.01,message="Запуск ClipMaster")
+            args = body.model_dump()
+            args["project_id"] = pid
+            result = run_clipmaster_stream_pipeline(svc, **args, checkpoint=cp,persist=persist,
+                                                    progress_cb=progress,cancel_event=cancel_ev)
+            check_cancelled(cancel_ev)
+            cp["clipmaster_result"] = result
+            count = len(result["clips"])
+            message = ("Готово" if body.auto_render else "Планы созданы") + f" · {count} · {result['ai_mode']}"
+            if result["errors"]:
+                message += " · " + ", ".join(result["errors"])
+            store.update_job(job_id,status="completed",stage="done",progress=1,message=message,checkpoint=cp)
         except JobCancelledError:
-            store.update_job(job_id, status="cancelled", message="ClipMaster отменён пользователем")
+            with _AUTO_LOCK:
+                pause = job_id in _PAUSING
+            store.update_job(job_id,status="paused" if pause else "cancelled",
+                             message="Приостановлено" if pause else "Отменено")
+        except RetryLater as exc:
+            store.update_job(job_id,status="paused",message=str(exc),checkpoint=cp)
         except Exception as exc:
-            store.update_job(job_id, status="failed", error=str(exc), message=f"Ошибка ClipMaster: {exc}")
+            detail = str(exc) if isinstance(exc,(RuntimeError,Fault)) else type(exc).__name__
+            if "https://" in detail:
+                detail = "Ошибка подключения к провайдеру"
+            store.update_job(job_id,status="failed",error=detail[:500],message="Ошибка ClipMaster")
         finally:
             with _AUTO_LOCK:
-                _AUTO_CANCEL_EVENTS.pop(job_id, None)
-
-    svc.api._EXECUTOR.submit(_worker)
-    return {"job_id": job_id, "project_id": pid, "status": "queued"}
+                _AUTO_CANCEL_EVENTS.pop(job_id,None)
+                _PAUSING.discard(job_id)
+    svc.api._EXECUTOR.submit(_worker,_measure_job=job_id)
+    return {"job_id":job_id,"project_id":pid,"status":"queued"}
 
 
 class SelfCorrectRequest(Model):
