@@ -195,7 +195,8 @@ class SpeechSession:
                 from ..core.jobs import JobCancelledError
                 if isinstance(exc, JobCancelledError) or self.device != "cuda":
                     raise
-                if self.batch > 1 and "memory" in str(exc).lower():
+                if self.model is not None and self.batch > 1 and "memory" in str(exc).lower():
+                    runner = segments = None
                     self.batch //= 2
                     continue
             runner = segments = self.model = None

@@ -1,7 +1,7 @@
 """Finite public Twitch HLS only. Signed URLs live in memory until the next playlist refresh."""
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -62,7 +62,10 @@ def parse(text, base):
         if line == "#EXT-X-DISCONTINUITY":
             epoch += 1
         elif line.startswith("#EXTINF:"):
-            pending = Decimal(line.split(":",1)[1].split(",")[0])
+            try:
+                pending = Decimal(line.split(":",1)[1].split(",")[0])
+            except InvalidOperation:
+                raise StreamError("Некорректный EXTINF") from None
             if not pending.is_finite() or not 0 < pending <= 60:
                 raise StreamError("Некорректная длительность сегмента")
         elif not line.startswith("#"):
@@ -238,6 +241,7 @@ class Stream:
         dest = folder / name
         try:
             for attempt in range(3):
+                check_cancelled(self.cancel)
                 guard(self.cancel,lambda msg:self.report("segments",pct,msg))
                 cleanup(folder)
                 try:
@@ -355,6 +359,19 @@ def shift(item, offset):
         for child in item.get(nested) or []:
             shift(child,offset)
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def supports_scale_cuda():
+    try:
+        flags = dict(timeout=5,creationflags=NO_WINDOW,stderr=subprocess.DEVNULL)
+        return b"scale_cuda" in subprocess.check_output(["ffmpeg","-hide_banner","-filters"],**flags) and (
+            b"cuda" in subprocess.check_output(["ffmpeg","-hide_banner","-hwaccels"],**flags))
+    except (OSError,subprocess.SubprocessError):
+        return False
+
+
 def visual_candidates(path, candidates, events, transcript, cancel, gpu=False):
     """Bounded 2 Hz analysis frames. Use GPU downscaling only for opted-in compatible H264 inputs."""
     import numpy as np
@@ -362,6 +379,10 @@ def visual_candidates(path, candidates, events, transcript, cancel, gpu=False):
     base = ["ffmpeg","-v","error","-nostdin","-y"]
     gpu_args = ["-hwaccel","cuda","-hwaccel_output_format","cuda"]
     try:
+        if gpu:
+            from ..core.hardware import _query_nvidia_smi
+            smi = _query_nvidia_smi()
+            gpu = bool(smi and smi[2] >= 1024 and supports_scale_cuda())
         for hw in ([True,False] if gpu else [False]):
             vf = ("fps=2,scale_cuda=160:90:format=nv12,hwdownload,format=nv12,format=gray"
                   if hw else "fps=2,scale=160:90,format=gray")

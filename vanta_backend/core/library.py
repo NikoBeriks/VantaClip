@@ -26,7 +26,7 @@ def ensure(ok, message):
 def files(root):
     root = media.local(root)
     if root.is_dir():
-        for item in root.iterdir():
+        for item in sorted(root.iterdir()):
             item = media.local(item)
             if item.is_dir():
                 yield from files(item)
@@ -58,7 +58,7 @@ def category(project, path, source_dir):
         if path.suffix.lower() in (".mp4", ".jpg", ".jpeg", ".png", ".ass", ".srt", ".vtt", ".webp"):
             return "result"
     if re.fullmatch(r"(?:transcript_chunks/|stream14/(?:chunk_[a-f0-9]{16}/)?(?:transcript_chunks/)?)?"
-                    r"(?:transcript|chunk_\d+|chat|heatmap|audio_events|visual_events|chapters|analysis|moments|timeline_events|ranking|state|stream|candidates|result)\.json", rel):
+                    r"(?:transcript|chunk_\d+|chat|heatmap|audio_events|visual_events|chapters|analysis|analysis_stages|discovery14|moments|timeline_events|ranking|state|stream|candidates|result)\.json", rel):
         return "analysis"
     if rel == "chat.json.done":
         return "analysis"

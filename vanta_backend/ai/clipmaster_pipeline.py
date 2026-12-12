@@ -509,24 +509,42 @@ def _pipeline(
         report("discovering", 0.45, "Локальный анализ всего стрима (речь, аудио, чат, вебкамера)...")
         chat_heat = analyze_chat_heatmap(Path(proj["chat_path"]), duration) if proj.get("chat_path") else []
         events = []
-        local_analysis = analyze_moments(
-            event_sink=events,
-            transcript=transcript,
-            wav_path=audio_path,
-            chat_heatmap=chat_heat,
-            game_hint=proj.get("game_hint", "auto"),
-            llm_cfg=None,  # Strict 0 API calls in Stage 1!
-            min_clip_sec=18.0,
-            max_clip_sec=55.0,
-            video_path=video_path,
-            auto_count=False,
-            top_k=max(max_candidates, 12),
-            free_only=True,
-            cancel_event=cancel_event,
-        )
+        fingerprint = cm.digest([video_path.stat().st_size,video_path.stat().st_mtime_ns,
+                                 transcript.get("cache_key"),proj.get("game_hint"),max_candidates,
+                                 (Path(proj["chat_path"]).stat().st_mtime_ns if proj.get("chat_path")
+                                  and Path(proj["chat_path"]).exists() else None)])
+        from ..native.bridge import atomic
+        analysis_file = media.local(proj_dir / "discovery14.json")
+        saved = {}
+        if analysis_file.is_file():
+            try:
+                saved = json.loads(analysis_file.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        if isinstance(saved,dict) and saved.get("key")==fingerprint:
+            local_analysis = saved
+            events = saved["events"]
+        else:
+            local_analysis = analyze_moments(
+                event_sink=events,
+                transcript=transcript,
+                wav_path=audio_path,
+                chat_heatmap=chat_heat,
+                game_hint=proj.get("game_hint", "auto"),
+                llm_cfg=None,  # Strict 0 API calls in Stage 1!
+                min_clip_sec=18.0,
+                max_clip_sec=55.0,
+                video_path=video_path,
+                auto_count=False,
+                top_k=max(max_candidates, 12),
+                free_only=True,
+                cancel_event=cancel_event,
+            )
+            saved = dict(key=fingerprint,events=events,moments=local_analysis.get("moments",[]),
+                         webcam_info=local_analysis.get("webcam_info"))
+            atomic(analysis_file,json.dumps(saved,ensure_ascii=False).encode())
         raw_candidates = local_analysis.get("moments") or []
 
-        from ..native.bridge import atomic
         atomic(media.local(proj_dir / "timeline_events.json"),json.dumps(events,ensure_ascii=False).encode())
         webcam_info = local_analysis.get("webcam_info") or {"has_webcam":False}
 
@@ -698,7 +716,7 @@ def _pipeline(
             desktop_source = None
             if stream:
                 desktop_source = (video_path,offset,stream.signature)
-            elif proj.get("platform") == "local":
+            elif proj.get("platform") == "local" and Path(proj.get("source_url") or "") == video_path:
                 desktop_source = (video_path,0,None)
             from ..video.face_tracker import detect_face_track
             face = detect_face_track(video_path,cand["start"]-offset,cand["end"]-offset,sample_fps=1.2)
