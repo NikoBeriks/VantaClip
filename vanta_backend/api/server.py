@@ -753,7 +753,9 @@ def cancel_job_ep(job_id: str) -> dict[str, Any]:
     if job["status"] in ("completed","cancelled"):
         raise HTTPException(409,"Задание уже завершено")
     if job_id in _legacy_cancel:
-        _legacy_cancel[job_id].set()
+        event = _legacy_cancel.get(job_id)
+        if event:
+            event.set()
     if job["kind"] == "restore" and job_id in restoring:
         restoring[job_id].set()
     if job["kind"] == "clipmaster_auto":
@@ -831,6 +833,12 @@ def list_all_clips_ep() -> dict[str, Any]:
 
 @app.delete("/api/clips/{clip_id}")
 def delete_clip_ep(clip_id: str) -> dict[str, Any]:
+    from ..core.jobs import _connect
+    with _connect(store.db_path) as db:
+        if _EXECUTOR.busy() or db.execute("""SELECT 1 FROM jobs JOIN clips USING(project_id)
+                WHERE clips.id=? AND jobs.status IN ('queued','running','paused','interrupted','cancelling')""",
+                (clip_id,)).fetchone():
+            raise HTTPException(409,"Нельзя удалять клип занятого проекта")
     ok = store.delete_clip(clip_id)
     if not ok:
         raise HTTPException(404, "Clip not found")

@@ -1,6 +1,9 @@
 """Only the cookie-authenticated desktop can change library lifecycle."""
 import re
 import threading
+import time
+from uuid import uuid4
+from subprocess import SubprocessError
 from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -59,6 +62,9 @@ def execute(request: Request, body: Operation):
         return library.apply(gateway.service.store, body.ids, body.action, body.token)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
+    except (RuntimeError, SubprocessError) as exc:
+        detail = str(exc) if str(exc) in ("low_ram","low_disk") else "Не удалось проверить целостность MP4"
+        raise HTTPException(409,detail) from None
     except (OSError, Fault):
         raise HTTPException(409, "Файл занят или недоступен. Проверьте журнал операций.") from None
 
@@ -84,8 +90,6 @@ def restore(request: Request, pid: str):
         folder = media.project_dir(pid)
         for name in ("source.mp4", "audio_16k.wav", "chat.json"):
             media.local(folder / name)
-        from uuid import uuid4
-        import time
         jid = uuid4().hex[:12]
         db.execute("""INSERT INTO jobs(id, project_id, kind, source, status, stage, created_at, updated_at)
                       VALUES(?,?, 'restore',?, 'queued','init',?,?)""", (jid, pid, p["source_url"], time.time(), time.time()))
@@ -108,6 +112,8 @@ def start_restore(svc, jid):
                 raise ValueError
             result = ingest_source(pid, j["source"], max_height=10000, cancel_event=cancel,
                                    progress_cb=lambda n, msg: store.update_job(jid, stage="ingesting", progress=n, message=msg))
+            if cancel.is_set():
+                raise JobCancelledError()
             length = result["media_info"]["duration"]
             original = store.get_project(pid)["duration"]
             if not length or (original and abs(original - length) > 1):

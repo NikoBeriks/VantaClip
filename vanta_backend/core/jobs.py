@@ -281,6 +281,11 @@ class JobStore:
         jid = uuid.uuid4().hex[:12]
         now = time.time()
         with _DB_LOCK, _connect(self.db_path) as conn:
+            if kind == "clipmaster_auto":
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("""SELECT 1 FROM jobs WHERE project_id=? AND status IN
+                        ('queued','running','paused','interrupted','cancelling')""",(project_id,)).fetchone():
+                    raise ValueError("project_busy")
             conn.execute(
                 """INSERT INTO jobs (id, project_id, kind, source, status, stage, progress, checkpoint_json, created_at, updated_at)
                    VALUES (?, ?, ?, ?, 'queued', 'init', 0.0, ?, ?, ?)""",

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -145,10 +146,14 @@ def download_python(client, folder, urls, budget, cancel):
 
 def download_rust(folder, urls, budget, cancel):
     cmd = dict(protocol=1, urls=urls, slots=limits()[0], budget=budget)
-    proc = subprocess.Popen([str(WORKER)], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    env = {k:v for k,v in os.environ.items() if k.upper() in ("SYSTEMROOT","WINDIR","TEMP","TMP","SYSTEMDRIVE")}
+    proc = subprocess.Popen([str(media.local(WORKER))], cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     try:
-        proc.stdin.write(json.dumps(cmd).encode()+b"\n")
+        line = json.dumps(cmd).encode()+b"\n"
+        if len(line)>2*2**20:
+            raise StreamError("Слишком большой пакет HLS")
+        proc.stdin.write(line)
         proc.stdin.flush()
         until = time.monotonic()+45*len(urls)
         while proc.poll() is None:
@@ -318,7 +323,8 @@ class Stream:
                         saved = json.loads(cache.read_text(encoding="utf-8"))
                     except ValueError:
                         pass
-                if saved.get("key") != fingerprint:
+                if not isinstance(saved,dict) or saved.get("key") != fingerprint or not all(
+                        isinstance(saved.get(k),list) for k in ("segments","events","candidates")):
                     with self.materialize(group,False,pct,"Сегменты · "+label) as video:
                         self.report("audio",pct,"Аудио · "+label)
                         wav = extract_audio_wav(video,folder/"audio_16k.wav",self.cancel)
@@ -358,9 +364,6 @@ def shift(item, offset):
     for nested in ("words","timeline_events"):
         for child in item.get(nested) or []:
             shift(child,offset)
-
-from functools import lru_cache
-
 
 @lru_cache(maxsize=1)
 def supports_scale_cuda():

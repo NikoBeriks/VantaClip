@@ -134,6 +134,8 @@ def scan(db, project, action=None):
                 kept.append(item)
             else:
                 chosen.append(item)
+    chosen.sort(key=lambda item:item["path"])
+    kept.sort(key=lambda item:item["path"])
     ready = [c for c in clips if c["export_path"]]
     state = "busy" if busy else "archive" if archived else "completed" if ready else "active"
     return dict(id=pid, title=project["title"], updated_at=project["updated_at"], duration=project["duration"],
@@ -176,7 +178,7 @@ def validate_outputs(store, db, pid, handles):
                "Требуется читаемый MP4 с H.264 и AAC")
         # A readable moov atom alone does not establish that the last frames survived.
         check = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
-                                "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
+                                "-map", "0:v:0", "-map", "0:a:0", "-abort_on", "empty_output_stream", "-f", "null", "-"],
                                capture_output=True, timeout=600, creationflags=subprocess.CREATE_NO_WINDOW)
         ensure(not check.returncode and not check.stderr, "Ошибка декодирования готового MP4")
 

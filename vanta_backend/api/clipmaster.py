@@ -156,8 +156,13 @@ def auto_stream(request: Request, body: AutoStreamRequest):
     else:
         proj = store.create_project(title="ClipMaster: " + src_label[:48], source_url=src_label)
         pid = proj["id"]
-    job = store.create_job("clipmaster_auto", src_label, project_id=pid,
-                           checkpoint={"request": body.model_dump()})
+    try:
+        job = store.create_job("clipmaster_auto", src_label, project_id=pid,
+                               checkpoint={"request": body.model_dump()})
+    except ValueError as exc:
+        if str(exc) != "project_busy":
+            raise
+        raise HTTPException(409,"У проекта есть незавершённое задание") from None
     return schedule_auto(svc, job["id"])
 
 
@@ -172,6 +177,10 @@ def schedule_auto(svc, job_id):
         cp = job["checkpoint"]
         if "request" not in cp:
             raise HTTPException(409,"Старое задание без параметров. Запустите ClipMaster из проекта.")
+        with _connect(store.db_path) as db:
+            if db.execute("""SELECT 1 FROM jobs WHERE project_id=? AND id<>? AND status IN
+                         ('queued','running','paused','interrupted','cancelling')""",(pid,job_id)).fetchone():
+                raise HTTPException(409,"У проекта есть другое задание")
         body = AutoStreamRequest.model_validate(cp["request"])
         _AUTO_CANCEL_EVENTS[job_id] = cancel_ev
         store.update_job(job_id,status="queued",error=None,message="Ожидание рабочего потока")

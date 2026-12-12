@@ -437,6 +437,10 @@ def _pipeline(
         duration = stream.duration
         proj = store.update_project(project_id, platform="twitch", title=stream.title, source_url=stream.source,
                                     duration=duration)
+        cp.setdefault("stream_profile",[settings["whisper_model"],settings["whisper_language"]])
+        if cp["stream_profile"] != [settings["whisper_model"],settings["whisper_language"]]:
+            raise RuntimeError("Восстановите модель и язык исходного задания")
+        persist()
         transcript, raw_candidates = stream.analyze(project_id)
         proj = store.update_project(project_id,transcript_path=str(media.project_dir(project_id)/"transcript.json"))
         raw_candidates, _ = _deduplicate_candidates(raw_candidates)
@@ -576,7 +580,7 @@ def _pipeline(
     rejected_candidates: list[dict[str, Any]] = []
 
     provider_key = [ai_provider_name,ai_model_name,settings.get("ai_base_url")]
-    if cp.setdefault("provider",provider_key) != provider_key and consent_cloud_text:
+    if cp.setdefault("provider",provider_key) != provider_key:
         raise RuntimeError("Настройки провайдера изменились. Возобновление с другой моделью запрещено.")
     if "ranking" in cp:
         candidates = cp["ranking"]
@@ -623,6 +627,7 @@ def _pipeline(
                 modalities_used = {"text": True, "images": bool(sheet_b64), "audio": False, "video": False}
                 if isinstance(resp.get("usage"), dict):
                     token_usage.append(resp["usage"])
+                    cp["usage"] = token_usage
                 parsed = _parse_json_object(resp.get("content", ""))
                 evals = {str(e.get("cand_id")): e for e in (parsed.get("evaluations") or []) if isinstance(e, dict)}
                 evaluated: list[dict[str, Any]] = []
@@ -684,7 +689,7 @@ def _pipeline(
 
     # Cross-stream deduplication
     ranked_candidates, dup_rejected = _deduplicate_candidates(candidates)
-    rejected_candidates.extend(dup_rejected)
+    rejected_candidates = [*rejected_candidates,*dup_rejected]
     selected = ranked_candidates[:max(0, int(max_clips))]
     stage_timings["ranking_ms"] = round((time.monotonic() - t0) * 1000)
 
@@ -728,7 +733,7 @@ def _pipeline(
             if not target:
                 # A silent candidate must carry measured frame evidence to satisfy HLT-02.
                 lo,hi = cand["start"],cand["end"]
-                if not any(lo<=r["start"]<r["end"]<=hi for r in tr_segments):
+                if not any(lo<=r["start"]<r["end"]<=hi and 0<len(r.get("text") or "")<=256 for r in tr_segments):
                     observed = media.events(proj,dict(start=lo,seconds=hi-lo,limit=50,offset=0),
                                             {"scene","visual","ocr","face","game"})
                     if not any(lo<=e["start"]<e["end"]<=hi for e in observed.get("items",[])):
@@ -835,6 +840,7 @@ def _pipeline(
                 while True:
                     check_cancelled(cancel_event)
                     cur_clip = store.get_clip(clip_id)
+                    require(cur_clip and editing.version(cur_clip)==ver,"version_conflict")
                     cur_plan = editing.read_plan(cur_clip)
                     r_args = editing.render_args(cur_plan, transcript)
                     if stream:
@@ -864,7 +870,7 @@ def _pipeline(
                     needs_fix = (
                         not qc_res.get("ok")
                         or int(qc_res.get("score") or 0) < 82
-                        or (isinstance(sync_res, dict) and sync_res.get("available") and float(sync_res.get("sync_score") or 100) < 70)
+                        or (isinstance(sync_res, dict) and sync_res.get("available") and float(sync_res.get("sync_score") or 0) < 85)
                     )
                     if not needs_fix or iterations >= min(2, max_qc_iterations):
                         break
@@ -885,6 +891,7 @@ def _pipeline(
                     thumb_path = None  # type: ignore[assignment]
 
                 cur_clip = store.get_clip(clip_id)
+                require(cur_clip and editing.version(cur_clip)==ver,"version_conflict")
                 store.save_clip(
                     project_id=project_id,
                     clip_id=clip_id,
@@ -906,7 +913,7 @@ def _pipeline(
                     export_path=str(out_mp4),
                     qc=qc_res,
                     sync=sync_res,
-                    status="completed" if qc_res.get("ok") else "needs_review",
+                    status="completed" if not needs_fix else "needs_review",
                 )
             clips_out.append(clip_record)
             completed[str(idx)] = clip_record
@@ -931,7 +938,7 @@ def _pipeline(
         "rejected": rejected_candidates[:15],
         "clips": clips_out,
         "api_calls": api_calls,
-        "token_usage": token_usage,
+        "token_usage": cp.get("usage",token_usage),
         "stage_timings_ms": stage_timings,
         "total_duration_ms": total_ms,
         "errors": errors,

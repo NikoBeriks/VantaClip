@@ -57,7 +57,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
 
   const delClip = async (id: string) => {
     if (!window.confirm('Удалить запись о клипе из библиотеки? MP4 останется на диске.')) return
-    await api.deleteClip(id)
+    try { await api.deleteClip(id) } catch (e:any) { setMsg(e.message); return }
     if (activePreview?.id === id) setActivePreview(null)
     await load()
   }
