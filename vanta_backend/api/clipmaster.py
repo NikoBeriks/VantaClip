@@ -10,6 +10,7 @@ from pydantic import Field, ValidationError
 from ..ai.clipmaster import Run, RetryLater
 from ..ai.clipmaster_pipeline import run_clipmaster_stream_pipeline
 from ..core.jobs import JobCancelledError, _connect
+from ..core.clipmaster_errors import record_failure
 from ..native import clipmaster as cm, editing
 from ..native.contract import Fault, Key, Model, ProjectId, Proposal, SkillRead, Target, TOOLS, require
 
@@ -187,10 +188,13 @@ def schedule_auto(svc, job_id):
 
     def _worker():
         from ..core.jobs import check_cancelled
+        last_stage = "starting"
         def persist():
             store.update_job(job_id,checkpoint=cp)
 
         def progress(stage,pct,msg):
+            nonlocal last_stage
+            last_stage = stage
             check_cancelled(cancel_ev)
             if "CPU" in msg and "Whisper" in msg:
                 cp["notice"] = "Whisper работает на CPU"
@@ -219,7 +223,9 @@ def schedule_auto(svc, job_id):
         except RetryLater as exc:
             store.update_job(job_id,status="paused",message=str(exc),checkpoint=cp)
         except Exception as exc:
-            detail = str(exc) if isinstance(exc,(RuntimeError,Fault)) else type(exc).__name__
+            detail = record_failure(exc, last_stage, job=job_id, project=pid)
+            if isinstance(exc,(RuntimeError,Fault)):
+                detail = str(exc)
             if "https://" in detail:
                 detail = "Ошибка подключения к провайдеру"
             store.update_job(job_id,status="failed",error=detail[:500],message="Ошибка ClipMaster")

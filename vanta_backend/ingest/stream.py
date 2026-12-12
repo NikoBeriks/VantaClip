@@ -18,6 +18,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from ..config import BASE_DIR
+from ..core.clipmaster_errors import record_failure
 from ..core.jobs import check_cancelled, kill_process_tree, run_cancellable_subprocess
 from ..core.resources import guard, limits
 from ..native import media
@@ -205,10 +206,33 @@ def download_rust(folder, urls, budget, cancel, names=None):
         proc.stdout.close()
 
 
-def cleanup(folder):
+def _unlink_temp(file):
+    if not TEMP.fullmatch(file.name):
+        raise StreamError("Некорректное имя временного файла HLS")
+    for delay in (.05, .15, .35, .7, None):
+        try:
+            media.inside(file, file.parent).unlink(missing_ok=True)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33) or delay is None:
+                raise
+            time.sleep(delay)
+
+
+def cleanup(folder, defer_proxy=None):
+    failure = None
     for file in media.local(folder).iterdir():
         if TEMP.fullmatch(file.name):
-            media.inside(file,folder).unlink()
+            try:
+                _unlink_temp(file)
+            except PermissionError as exc:
+                if (defer_proxy and file.name == "proxy.mp4" and
+                        getattr(exc, "winerror", None) in (32, 33) and defer_proxy(file)):
+                    record_failure(exc, "proxy_deferred", project=folder.parent.parent.name, window=folder.name)
+                    continue
+                failure = failure or exc
+    if failure:
+        raise failure
 
 
 def wait_retry(exc, attempt, cancel, report):
@@ -235,16 +259,38 @@ class Stream:
         self.settings, self.report, self.cancel = settings, report, cancel
         self.root = media.local(media.project_dir(pid) / "stream14")
         self.root.mkdir(parents=True,exist_ok=True)
+        self.pending_proxy = None
         for folder in self.root.iterdir():
             if re.fullmatch("(chunk|cut)_[a-f0-9]{16}",folder.name):
-                cleanup(folder)
+                cleanup(folder, self._defer_proxy)
         self.limit = min(4096,max(128,int(settings.get("stream_cache_mb",768)))) * 2**20
         self.client = httpx.Client(timeout=20, trust_env=False, follow_redirects=False)
         self.signature = None
         self.audio_list = None
 
+    def _defer_proxy(self, file):
+        # Bound retained media to one completed window. A cache miss still requires
+        # strict cleanup before writing anything into the same directory.
+        if not file.parent.name.startswith("chunk_"):
+            return False
+        if not media.inside(file.with_name("result.json"), file.parent).is_file():
+            return False
+        if self.pending_proxy:
+            try:
+                _unlink_temp(self.pending_proxy)
+            except PermissionError:
+                return False
+        self.pending_proxy = file
+        return True
+
     def close(self):
         self.client.close()
+        if self.pending_proxy:
+            try:
+                _unlink_temp(self.pending_proxy)
+            except PermissionError as exc:
+                record_failure(exc, "proxy_close", project=self.root.parent.name,
+                               window=self.pending_proxy.parent.name)
 
     def connect(self, pct=.01):
         for attempt in range(3):
@@ -327,6 +373,8 @@ class Stream:
                 check_cancelled(self.cancel)
                 guard(self.cancel,lambda msg:self.report("segments",pct,msg))
                 cleanup(folder)
+                if self.pending_proxy and self.pending_proxy.parent == folder:
+                    self.pending_proxy = None
                 try:
                     current = [s for s in self.lists[int(full)] if start<=s.start<end]
                     if descriptor(current) != descriptor(group):
@@ -342,7 +390,13 @@ class Stream:
                         a_m3u8, a_urls, a_names, a_is_fmp4 = self._build_local_playlist(audio_current, a_ext, prefix="a_")
                         urls.extend(a_urls)
                         names.extend(a_names)
-                    budget = (min(self.limit,shutil.disk_usage(folder).free-512*2**20)-8*2**20)//2
+                    retained = 0
+                    if self.pending_proxy:
+                        try:
+                            retained = media.inside(self.pending_proxy, self.root).stat().st_size
+                        except FileNotFoundError:
+                            self.pending_proxy = None
+                    budget = (min(self.limit-retained,shutil.disk_usage(folder).free-512*2**20)-8*2**20)//2
                     if budget < 1:
                         raise StreamError("Недостаточно места для кэша")
                     self.report("segments",pct,label)
@@ -373,12 +427,17 @@ class Stream:
             if info["vcodec"] not in ("h264","hevc") or info["acodec"]!="aac" or abs(info["duration"]-float(end-start))>.5:
                 raise StreamError("Нарушена синхронизация HLS или неподдерживаемые кодеки. Выберите Full Download.")
             for fname in names:
-                seg_p = folder / fname
-                if seg_p.exists():
-                    media.inside(seg_p,folder).unlink()
+                _unlink_temp(folder / fname)
             yield dest
-        finally:
-            cleanup(folder)
+        except BaseException:
+            # Never replace cancellation or the original analysis error with cleanup.
+            try:
+                cleanup(folder)
+            except Exception as exc:
+                record_failure(exc, "cleanup", project=self.root.parent.name, window=folder.name)
+            raise
+        else:
+            cleanup(folder, self._defer_proxy)
 
     def key(self, group):
         return hashlib.sha256(f"{self.signature}:{group[0].start}:{group[-1].end}".encode()).hexdigest()[:16]
@@ -615,4 +674,4 @@ def visual_candidates(path, candidates, events, transcript, cancel, gpu=False):
                 if len(tile)==160*90:
                     c["_tile"] = base64.b64encode(tile).decode("ascii")
     finally:
-        raw.unlink(missing_ok=True)
+        _unlink_temp(raw)

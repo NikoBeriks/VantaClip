@@ -508,16 +508,15 @@ def detect_stream_webcam(video_path: Path, duration: float) -> dict[str, Any]:
 
     if not video_path.exists() or duration < 5.0:
         return {"has_webcam": False, "corner": None, "hits": 0, "samples": 0}
-    cap = cv2.VideoCapture(_ascii_safe_path(str(video_path)))
-    if not cap.isOpened():
-        return {"has_webcam": False, "corner": None, "hits": 0, "samples": 0}
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     mp_det = _get_mediapipe_face_detector()
     sample_ts = [duration * ((i + 0.5) / 6.0) for i in range(6)]
     corners: list[str] = []
     samples = 0
+    cap = cv2.VideoCapture(_ascii_safe_path(str(video_path)))
     try:
+        if not cap.isOpened():
+            return {"has_webcam": False, "corner": None, "hits": 0, "samples": 0}
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         import mediapipe as mp
 
         for ts in sample_ts:
@@ -564,11 +563,6 @@ def analyze_candidate_multimodal_video(
     from ..video.face_tracker import _ascii_safe_path
 
     events: list[TimelineEvent] = []
-    cap = cv2.VideoCapture(_ascii_safe_path(str(video_path)))
-    if not cap.isOpened():
-        return {"ok": False, "events": [], "visual_score": 0.0, "ocr_score": 0.0, "face_score": 0.0, "keyframes_b64": []}
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     dur = max(1.0, end_sec - start_sec)
     n_samples = 6
     sample_times = [start_sec + dur * ((i + 0.5) / n_samples) for i in range(n_samples)]
@@ -593,7 +587,11 @@ def analyze_candidate_multimodal_video(
     except Exception:
         mp = None  # type: ignore[assignment]
 
+    cap = cv2.VideoCapture(_ascii_safe_path(str(video_path)))
     try:
+        if not cap.isOpened():
+            return {"ok": False, "events": [], "visual_score": 0.0, "ocr_score": 0.0, "face_score": 0.0, "keyframes_b64": []}
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         for idx, ts in enumerate(sample_times):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(ts * fps))
             ok, frame = cap.read()
@@ -709,11 +707,12 @@ def analyze_candidate_multimodal_video(
         try:
             from scenedetect import ContentDetector, SceneManager, open_video
 
-            vid = open_video(_ascii_safe_path(str(video_path)))
-            vid.seek(start_sec)
-            sm = SceneManager()
-            sm.add_detector(ContentDetector(threshold=28.0, min_scene_len=30))
-            sm.detect_scenes(video=vid, end_time=end_sec, frame_skip=10)
+            # Release the decoder before Smart Streaming unlinks the proxy on Windows.
+            with open_video(_ascii_safe_path(str(video_path))) as vid:
+                vid.seek(start_sec)
+                sm = SceneManager()
+                sm.add_detector(ContentDetector(threshold=28.0, min_scene_len=30))
+                sm.detect_scenes(video=vid, end_time=end_sec, frame_skip=10)
             for s_start, _ in sm.get_scene_list():
                 cut_t = float(s_start.get_seconds())
                 if start_sec + 1.0 < cut_t < end_sec - 1.0:
