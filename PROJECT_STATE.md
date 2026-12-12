@@ -1,10 +1,8 @@
-# VANTA Clips 1.2.0-dev — Native MCP
+# VANTA Clips 1.2.0-rc1 — Native MCP (Независимая приёмка завершена)
 
-**12 декабря 2026. Только разработка.** Ветка `feature/vanta-1.2-native-mcp`, исходный код `5a8c138`. Стабильная контрольная точка `master` / `v1.1.2` — `e637a55`. Релизная сборка, установка, новый тег и слияние не выполнялись.
+**12 декабря 2026. Независимая приёмка Antigravity завершена.** Ветка приёмки `qa/vanta-1.2-acceptance` (коммит исправлений `771ad66` поверх `feature/vanta-1.2-native-mcp` `5a8c138` / `33700d4`). Стабильная контрольная точка `master` / `v1.1.2` (`e637a55`) и установленная рабочая программа не изменялись.
 
-Добавлены 78 инструментов STDIO, общий Windows-backend и очередь SQLite, управляемые разрешения, версионный монтаж, доступ к Moment Intelligence V3, Smart Captions, Motion Studio, FFmpeg и Visual QC. MCP выключен по умолчанию. Настройка выполняется в Obsidian. Дизайн MONO и будущий ClipMaster остаются отдельными этапами.
-
-Тестирование не выполнялось по требованию пользователя. Реализация передана Antigravity для независимой проверки. Следующий этап описан в [MCP_HANDOFF.md](MCP_HANDOFF.md) и [MCP_ACCEPTANCE_PLAN.md](MCP_ACCEPTANCE_PLAN.md). Сборка, реальные клиенты, медиапайплайн, безопасность, конкурентное редактирование, производительность и регрессия не подтверждены.
+Подтверждены все 78 STDIO MCP-инструментов (положительные и отрицательные сценарии, `tests/test_native_mcp.py`, 25/25 pytest), реальное подключение Python MCP SDK 2.3.0, MCP Inspector CLI, конфиги Antigravity и Codex, единый версионный план редактирования (встроенный Studio ↔ Gemini AI Director ↔ MCP), аппаратный `h264_nvenc` и CUDA на GTX 1660 SUPER, Visual QC 99/100 и ASR-проверка 3 созданных через MCP клипов, а также QA-сборки (`VANTA-Clips.exe`, `VANTA-Clips-Setup.exe`, `VANTA-Clips-Portable-win64.zip`). Полные результаты — в [MCP_ACCEPTANCE_REPORT.md](MCP_ACCEPTANCE_REPORT.md). Слияние с `master` и обновление установленной версии ожидают отдельного утверждения пользователя.
 
 ## Архив состояния 1.0 Personal
 
