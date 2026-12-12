@@ -7,12 +7,12 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("VANTA Clips")]
-[assembly: AssemblyDescription("VANTA Clips 1.2.0 — Obsidian AI Studio & Native MCP")]
+[assembly: AssemblyDescription("VANTA Clips 1.3.0-rc.1 — Obsidian AI Studio, ClipMaster & Native MCP")]
 [assembly: AssemblyCompany("VANTA Personal Studio")]
 [assembly: AssemblyProduct("VANTA Clips")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
-[assembly: AssemblyInformationalVersion("1.2.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0-rc.1")]
 
 namespace VantaClipsLauncher
 {
@@ -83,8 +83,12 @@ namespace VantaClipsLauncher
                 using (var p = Process.Start(psi))
                 {
                     if (p == null) return false;
+                    string stderr = "";
+                    var errThread = new Thread(() => { try { stderr = p.StandardError.ReadToEnd(); } catch { } });
+                    errThread.IsBackground = true;
+                    errThread.Start();
                     string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
+                    errThread.Join(15000);
                     p.WaitForExit();
                     File.AppendAllText(logPath, ">>> " + exe + " " + args + "\r\n" + stdout + "\r\n" + stderr + "\r\n");
                     return p.ExitCode == 0;
@@ -104,7 +108,7 @@ namespace VantaClipsLauncher
                 var psi = new ProcessStartInfo
                 {
                     FileName = pyConsole,
-                    Arguments = "-E -c \"import importlib.metadata as m, fastapi, uvicorn, httpx, PIL, python_multipart, mcp_types; from mcp.server import Server; assert m.version('mcp') == '2.3.0'\"",
+                    Arguments = "-E -c \"import importlib.metadata as m, fastapi, uvicorn, httpx, PIL, python_multipart, jsonschema, mcp_types; from mcp.server import Server; assert m.version('mcp') == '2.3.0'\"",
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
@@ -138,7 +142,7 @@ namespace VantaClipsLauncher
 
             if (File.Exists(reqPath))
             {
-                if (!RunCmd(venvPy, "-E -m pip install --disable-pip-version-check -r \"" + reqPath + "\"", logPath))
+                if (!RunCmd(venvPy, "-E -m pip install --disable-pip-version-check --progress-bar off -r \"" + reqPath + "\"", logPath))
                 {
                     return false;
                 }
@@ -157,7 +161,7 @@ namespace VantaClipsLauncher
             string vantaPy = Path.Combine(appDir, "vanta.py");
             if (!File.Exists(vantaPy))
             {
-                MessageBox.Show("Не найден файл vanta.py рядом с VANTA-Clips.exe.", "VANTA Clips 1.2.0", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Не найден файл vanta.py рядом с VANTA-Clips.exe.", "VANTA Clips 1.3.0-rc.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
 
@@ -203,7 +207,7 @@ namespace VantaClipsLauncher
                 };
                 lblSub = new Label
                 {
-                    Text = "1.2.0 · Запуск Obsidian AI Studio...",
+                    Text = "1.3.0-rc.1 · Запуск Obsidian AI Studio...",
                     ForeColor = Color.FromArgb(148, 163, 184),
                     Font = new Font("Segoe UI", 10),
                     AutoSize = false,
@@ -224,7 +228,7 @@ namespace VantaClipsLauncher
             {
                 if (lblSub != null)
                 {
-                    lblSub.Text = "1.2.0 · Подготовка изолированного окружения (.venv)...";
+                    lblSub.Text = "1.3.0-rc.1 · Подготовка изолированного окружения (.venv)...";
                     Application.DoEvents();
                 }
                 string depLog = Path.Combine(dataDir, "logs", "setup_deps.log");
@@ -232,8 +236,8 @@ namespace VantaClipsLauncher
                 {
                     if (splash != null) { splash.Close(); splash.Dispose(); }
                     MessageBox.Show(
-                        "Не удалось подготовить изолированное Python-окружение VANTA Clips 1.2.0.\nУбедитесь, что установлен Python 3.11+ и проверьте лог: " + depLog,
-                        "VANTA Clips 1.2.0",
+                        "Не удалось подготовить изолированное Python-окружение VANTA Clips 1.3.0-rc.1.\nУбедитесь, что установлен Python 3.11+ и проверьте лог: " + depLog,
+                        "VANTA Clips 1.3.0-rc.1",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error
                     );
@@ -241,7 +245,7 @@ namespace VantaClipsLauncher
                 }
                 if (lblSub != null)
                 {
-                    lblSub.Text = "1.2.0 · Окружение готово · Запуск студии...";
+                    lblSub.Text = "1.3.0-rc.1 · Окружение готово · Запуск студии...";
                     Application.DoEvents();
                 }
             }
@@ -273,7 +277,7 @@ namespace VantaClipsLauncher
                             string logFile = Path.Combine(dataDir, "logs", "desktop_runtime.log");
                             string errTail = File.Exists(logFile) ? File.ReadAllText(logFile) : "Нет журнала запуска.";
                             if (errTail.Length > 700) errTail = errTail.Substring(errTail.Length - 700);
-                            MessageBox.Show("VANTA Clips 1.2.0 завершился при запуске:\n\n" + errTail, "VANTA Clips 1.2.0", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show("VANTA Clips 1.3.0-rc.1 завершился при запуске:\n\n" + errTail, "VANTA Clips 1.3.0-rc.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
                             return proc.ExitCode != 0 ? proc.ExitCode : 1;
                         }
                     }
@@ -290,7 +294,7 @@ namespace VantaClipsLauncher
             catch (Exception ex)
             {
                 if (splash != null) { splash.Close(); splash.Dispose(); }
-                MessageBox.Show("Ошибка запуска VANTA Clips 1.2.0:\n" + ex.Message, "VANTA Clips 1.2.0", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Ошибка запуска VANTA Clips 1.3.0-rc.1:\n" + ex.Message, "VANTA Clips 1.3.0-rc.1", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }

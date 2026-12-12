@@ -498,6 +498,23 @@ def render_args(p, transcript):
     has_transcript = bool(transcript.get("segments"))
     require(not p["add_subtitles"] or words or p["words"] == [] or has_transcript, "unavailable",
             "Analyze speech, supply timed words or disable subtitles")
+    asr_words = words_for({**p, "words": None}, transcript) if any(len(str(w["text"]).split()) > 1 for w in words) else []
+    rendered_segments = []
+    for w in words:
+        tokens = str(w["text"]).strip().split()
+        if len(tokens) <= 1:
+            seg_words = [dict(start=w["start"], end=w["end"], word=w["text"])]
+        else:
+            matched = [
+                dict(start=max(w["start"], aw["start"]), end=min(w["end"], aw["end"]), word=aw["text"])
+                for aw in asr_words
+                if aw["end"] > w["start"] + 0.02 and aw["start"] < w["end"] - 0.02
+                and min(w["end"], aw["end"]) > max(w["start"], aw["start"]) + 0.01
+            ]
+            norm_m = "".join(ch for ch in "".join(m["word"] for m in matched).lower() if ch.isalnum())
+            norm_w = "".join(ch for ch in str(w["text"]).lower() if ch.isalnum())
+            seg_words = matched if (matched and norm_m == norm_w) else []
+        rendered_segments.append(dict(start=w["start"], end=w["end"], text=w["text"], words=seg_words))
     h = p["highlight"]
     options = {k: p[k] for k in ("layout", "aspect", "subtitle_preset", "subtitle_scale", "rotate_banners",
                                   "game_crop", "cam1_crop", "cam2_crop", "split_ratio", "add_subtitles")}
@@ -506,6 +523,5 @@ def render_args(p, transcript):
                 force_layout=True, custom_regions=p["custom_regions"], source_segments=p["segments"],
                 start_sec=0., end_sec=duration(p["segments"]),
                 caption_bottom=p["bottom"], caption_highlight="&H00"+h[5:7]+h[3:5]+h[1:3] if h else None,
-                transcript={"segments": [dict(start=w["start"], end=w["end"], text=w["text"],
-                    words=[dict(start=w["start"], end=w["end"], word=w["text"])]) for w in words]})
+                transcript={"segments": rendered_segments})
 

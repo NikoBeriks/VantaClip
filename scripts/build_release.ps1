@@ -1,4 +1,4 @@
-﻿# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.2.0
+﻿# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.3.0-rc.1
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot

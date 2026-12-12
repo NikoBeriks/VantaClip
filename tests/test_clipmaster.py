@@ -276,3 +276,48 @@ def test_expanded_editing_and_bounded_self_correction(scene):
     r3 = cm.post_render_self_correct(s.svc, s.sel["clip_id"], bad_qc2_clip, max_iterations=2)
     assert r3["corrected"] is False and r3["status"] == "needs_review" and r3["iterations_used"] == 2
 
+
+def test_clipmaster_phrase_captions_expand_to_word_level_subtitles():
+    """Multi-word ClipMaster phrases must expand into word-level tokens so Smart Captions keep full font size."""
+    from vanta_backend.native import editing
+    from vanta_backend.video.subtitles import measure_subtitle_bounds
+
+    transcript = {
+        "segments": [{
+            "start": 10.0, "end": 13.0,
+            "text": "Блин, смотрите на поласы, мне страшно",
+            "words": [
+                {"word": "Блин,", "start": 10.0, "end": 10.4},
+                {"word": "смотрите", "start": 10.4, "end": 10.9},
+                {"word": "на", "start": 10.9, "end": 11.1},
+                {"word": "поласы,", "start": 11.1, "end": 11.7},
+                {"word": "мне", "start": 11.7, "end": 12.1},
+                {"word": "страшно", "start": 12.1, "end": 13.0},
+            ],
+        }]
+    }
+    plan = editing.validate(dict(
+        segments=[dict(start=10.0, end=14.0)],
+        aspect="9:16",
+        layout="blur_backdrop",
+        subtitle_preset="active_word_pill",
+        subtitle_scale=1.15,
+        add_subtitles=True,
+        words=[dict(start=0.0, end=3.0, text="Блин, смотрите на поласы, мне страшно")],
+    ), 20.0)
+
+    r_args = editing.render_args(plan, transcript)
+    segs = r_args["transcript"]["segments"]
+    assert len(segs) == 1
+    assert len(segs[0]["words"]) == 6
+    assert [w["word"] for w in segs[0]["words"]] == ["Блин,", "смотрите", "на", "поласы,", "мне", "страшно"]
+
+    metrics = measure_subtitle_bounds(
+        r_args["transcript"], 0.0, 4.0, 1080, 1920,
+        preset="active_word_pill", font_scale=1.15, layout_id="blur_backdrop",
+    )
+    assert metrics["font_size"] >= 60
+    assert metrics["font_height_ratio"] >= 0.028
+    assert metrics["clipped"] is False
+
+

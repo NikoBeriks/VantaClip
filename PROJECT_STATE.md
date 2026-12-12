@@ -1,6 +1,6 @@
-# VANTA Clips 1.3.0-dev · ClipMaster
+# VANTA Clips 1.3.0-rc.1 · ClipMaster (Стабилизация RC.1 завершена)
 
-12 декабря 2026. Ветка dev/clipmaster-1.3.0 поверх 610dbb6. Установленная 1.2.0 сохранена. Исходники dev используют vanta_data_dev либо отдельный VANTA_DATA_DIR. Единый runtime подключён к защищённому API и MCP. Независимая приёмка Antigravity открыта. См. [карту возможностей, тесты и ограничения](CLIPMASTER_HANDOFF.md). Стабильный выпуск не согласован.
+12 декабря 2026. Ветка `dev/clipmaster-1.3.0` поверх `610dbb6` (`v1.2.0`). Установленная версия `1.2.0` (`C:\Users\Рахим\AppData\Local\VANTA Clips`) сохранена без изменений. Устранена регрессия масштаба и пословного разбиения субтитров ClipMaster (`editing.render_args` -> `font_size=86px`, Visual QC `99/100`, Sync `97–100/100` на всех трёх вертикальных клипах), исправлены метаданные PE (`1.3.0.0`/`1.3.0-rc.1`), проверка `jsonschema` и pipe-deadlock `.venv` в `VantaLauncher.cs`/`VantaSetup.cs`, пересобраны и верифицированы Setup и Portable, подтверждена сохранность библиотеки `1.2.0` (`7` проектов, `8` клипов) на копии данных. См. [отчёт о приёмке и стабилизации RC.1](CLIPMASTER_ACCEPTANCE_REPORT.md) и [карту возможностей](CLIPMASTER_HANDOFF.md). Установка поверх `1.2.0` ожидает подтверждения пользователя.
 
 # VANTA Clips 1.2.0 — Native MCP (Релиз установлен и принят)
 
