@@ -177,7 +177,7 @@ def _choose_professional_layout(aspect: str, webcam_present: bool, category: str
         return "top_cam" if webcam_present else "fit_16_9"
     # 9:16 vertical
     if webcam_present:
-        return "top_cam" if category in ("funny_dialogue", "sarcasm", "provocation", "emotional_reaction") else "circle_cam"
+        return "top_cam" if category in ("funny", "dialogue", "emotional", "sad", "heartfelt", "story") else "circle_cam"
     return "blur_backdrop"
 
 
@@ -193,6 +193,7 @@ def _build_clipmaster_plan_for_candidate(
     enable_brand: bool,
     enable_motion: bool,
     enable_dynamic_framing: bool,
+    preferences=None,
 ) -> dict[str, Any]:
     """Build a complete, deterministic, schema-validated ClipPlan 1.0 for a ranked candidate."""
     lo_ms, hi_ms = packet["window_ms"]
@@ -230,7 +231,13 @@ def _build_clipmaster_plan_for_candidate(
                     "evidence_id": e["id"],
                 })
 
-    category = str(candidate.get("category") or "funny_dialogue")
+    category = str(candidate.get("category") or "dialogue")
+    preferences = preferences or {}
+    direction = candidate.get("director") or semantics.director([category], preferences)
+    calm = direction["style"] == "calm"
+    accent = round(candidate.get("accent_sec", lo_ms/1000)*1000)-lo_ms
+    has_accent = 500 <= accent <= total_ms-2000 and bool(candidate.get("beats", {}).keys() &
+                                                        {"reaction", "turn", "resolution"})
     webcam_present = webcam_status == "present" and cam1_crop is not None
     layout = _choose_professional_layout(aspect, webcam_present, category)
 
@@ -254,21 +261,26 @@ def _build_clipmaster_plan_for_candidate(
     # Restrained SFX: only when candidate has strong reaction/surprise/clutch and user enabled SFX
     sfx_cues = []
     sfx_hint = str(candidate.get("sfx_hint") or "none")
-    if enable_sfx and sfx_hint in cm.SFX_STYLES and total_ms >= 4000:
-        sfx_cues.append({"at_ms": 180, "style": sfx_hint, "reason": f"accent_{category}"})
+    for row in asr_ev:
+        if row["source_in_ms"] <= lo_ms+accent < row["source_out_ms"]:
+            accent = row["source_out_ms"]-lo_ms
+            has_accent = has_accent and accent <= total_ms-2000
+            break
+    if enable_sfx and direction["sfx"] and has_accent and sfx_hint in cm.SFX_STYLES and not any(
+            x["source_in_ms"] < lo_ms+accent+400 and x["source_out_ms"] > lo_ms+accent for x in asr_ev):
+        sfx_cues.append({"at_ms": accent, "style": sfx_hint, "reason": f"accent_{category}"})
 
     # Subtitle style tuned to moment vibe (with keyword highlight & readable sizing)
     sub_preset = str(candidate.get("subtitle_preset") or "")
     avail_presets = packet["capabilities"].get("subtitle_presets") or []
-    if sub_preset not in avail_presets:
-        if category in ("funny_dialogue", "sarcasm"):
-            sub_preset = "viral_white_yellow" if "viral_white_yellow" in avail_presets else "active_word_pill"
-        elif category in ("provocation", "unexpected"):
-            sub_preset = "pill_viral_yellow" if "pill_viral_yellow" in avail_presets else "active_word_pill"
-        elif category == "game_clutch":
-            sub_preset = "active_word_pill"
-        else:
-            sub_preset = "competitor_clean_bold" if "competitor_clean_bold" in avail_presets else "active_word_pill"
+    if calm or category in ("story", "dialogue", "insight"):
+        sub_preset = "competitor_clean_bold"
+    elif sub_preset not in avail_presets:
+        sub_preset = "viral_white_yellow" if category == "funny" else "active_word_pill"
+    if avail_presets and not calm:
+        preferred = max(avail_presets, key=lambda x: preferences.get("subtitle:"+x, 0))
+        if preferences.get("subtitle:"+preferred, 0) > preferences.get("subtitle:"+sub_preset, 0):
+            sub_preset = preferred
 
     caption_style = {
         "preset": sub_preset,
@@ -277,26 +289,26 @@ def _build_clipmaster_plan_for_candidate(
         "highlight": None,
     }
 
-    dynamic_framing = {
-        "enable_dynamic_pan": bool(enable_dynamic_framing and aspect == "9:16" and not webcam_present),
-        "enable_dynamic_composition": bool(enable_dynamic_framing and aspect == "9:16" and not webcam_present),
-        "add_zoom": bool(category in ("emotional_reaction", "unexpected", "game_clutch") and not webcam_present),
-        "game_zoom": 1.08 if (aspect == "9:16" and not webcam_present) else 1.0,
-    }
+    vertical = enable_dynamic_framing and aspect == "9:16" and not webcam_present
+    dynamic_framing = dict(enable_dynamic_pan=False, enable_dynamic_composition=False, add_zoom=False, game_zoom=1.)
+    if vertical and direction["zoom"] and has_accent and "epic" not in candidate.get("categories", []):
+        dynamic_framing["accent_ms"] = accent
+    elif vertical and direction["pace"] == "fast":
+        dynamic_framing["enable_dynamic_pan"] = True
 
     # Restrained contextual sticker: max 1 sticker only when motion enabled AND high-impact moment
     effects = []
     avail_fx = packet["capabilities"].get("effects") or []
     cand_score = float(candidate.get("score") or 0.0)
-    if enable_motion and avail_fx and total_ms >= 10000 and cand_score >= 76.0:
+    if enable_motion and direction["stickers"] and has_accent and avail_fx and cand_score >= 70:
         preferred_fx = (
-            "laugh_cry" if category in ("funny_dialogue", "sarcasm")
-            else "fire_hype" if category in ("game_clutch", "emotional_reaction")
+            "laugh_cry" if category == "funny"
+            else "fire_hype" if category in ("epic", "emotional")
             else "shock_wow" if category == "unexpected"
             else None
         )
         if preferred_fx and preferred_fx in avail_fx:
-            fx_in = min(1500, total_ms // 5)
+            fx_in = accent
             fx_out = min(total_ms - 500, fx_in + 3200)
             if fx_out > fx_in + 500:
                 effects.append({
@@ -310,7 +322,7 @@ def _build_clipmaster_plan_for_candidate(
                     "scale": 0.78,
                 })
 
-    transition = "fade" if category in ("emotional_reaction", "story") and total_ms >= 12000 else "none"
+    transition = "fade" if calm and total_ms >= 12000 and asr_ev and asr_ev[0]["source_in_ms"] >= lo_ms+300 else "none"
 
     brand_id = packet["capabilities"].get("brand_profile_id") if enable_brand else None
     limitations = []
@@ -756,7 +768,7 @@ def _pipeline(
                     enable_sfx=enable_sfx,
                     enable_brand=enable_brand,
                     enable_motion=enable_motion,
-                    enable_dynamic_framing=enable_dynamic_framing,
+                    enable_dynamic_framing=enable_dynamic_framing, preferences=preferences,
                 )
                 proposal = {
                     "selection": sel_obj,
@@ -794,6 +806,11 @@ def _pipeline(
                                     bx, by, bscale, bpreset = 0.50, 0.37, 0.88, "twitch_purple_white"
                                 else:
                                     bx, by, bscale, bpreset = 0.36, 0.14, 0.88, "twitch_purple"
+                                presets = [k for k, v in editing.BANNER_PRESETS.items() if v["platform"] == "twitch"]
+                                if presets:
+                                    best = max(presets, key=lambda k: preferences.get("banner:"+k, 0))
+                                    if preferences.get("banner:"+best, 0) > preferences.get("banner:"+bpreset, 0):
+                                        bpreset = best
                                 layers.append(dict(
                                     kind="banner", preset=bpreset, animation="ease_out_slide",
                                     start=0.0, end=total_s, x=bx, y=by, scale=bscale,
@@ -823,6 +840,9 @@ def _pipeline(
                 "layout": clip_plan["layout"],
                 "category": cand.get("category", "funny_dialogue"),
                 "axes": cand.get("axes"),
+                "director": cand.get("director"),
+                "categories": cand.get("categories"),
+                "confidence": cand.get("confidence"),
                 "version": ver,
                 "export_path": None,
                 "qc": None,
@@ -869,10 +889,13 @@ def _pipeline(
                     ass_path = Path(render_info["ass_path"]) if render_info.get("ass_path") and Path(render_info["ass_path"]).exists() else None
                     sync_res = verify_audio_subtitle_sync(out_mp4, ass_path) if ass_path else None
 
+                    if not sync_res:
+                        sync_res = ((qc_res.get("visual_quality") or {}).get("checks") or {}).get("audio_subtitle_sync")
+                    sync_checked = bool(sync_res and (sync_res.get("checked") or sync_res.get("available")))
                     needs_fix = (
                         not qc_res.get("ok")
                         or int(qc_res.get("score") or 0) < 82
-                        or (isinstance(sync_res, dict) and sync_res.get("available") and float(sync_res.get("sync_score") or 0) < 85)
+                        or (sync_checked and (float(sync_res.get("sync_score") or 0) < 85 or sync_res.get("overlapping_cues")))
                     )
                     if not needs_fix or iterations >= min(2, max_qc_iterations):
                         break
@@ -910,6 +933,13 @@ def _pipeline(
                     thumbnail_path=str(thumb_path) if thumb_path else None,
                     expected_version=editing.version(cur_clip),
                 )
+                intact = all(any(seg["start"] <= beat["source_in_ms"]/1000 and
+                                 seg["end"] >= beat["source_out_ms"]/1000 for seg in cur_plan["segments"])
+                             for beat in clip_plan["protected_beats"])
+                clip_record["semantic_qc"] = dict(protected_intervals="pass" if intact else "fail",
+                                                   human_review="unknown")
+                needs_fix = needs_fix or not intact or "incomplete_captions" in clip_plan["limitations"] or (
+                    bool(clip_plan["captions"]) and not sync_checked)
                 clip_record.update(
                     version=editing.version(cur_clip),
                     export_path=str(out_mp4),

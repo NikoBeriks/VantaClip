@@ -5,7 +5,7 @@
   "references/02-comedy.md": "0c99c02ade2908c6667c5d1e1d891fdafba63d322100b45597fe8ee52229233e",
   "references/03-story.md": "e35d6e76eceda110bd75f0918167f7873bf28b26e2d7f6584ba13d128752af37",
   "references/04-retention.md": "f93c0f182390279b7560e8d964e94a8026ed4d2f57b9eedf75f7144914f884f7",
-  "references/05-editing.md": "cb7777459bfb3af1c3b649f89a4f19f7a09088f5ae671c372db060ffc159a1b3",
+  "references/05-editing.md": "245b185d966c997e1b2ad8a5be997280905a0dbe9579b73333f8513a03dca6fe",
   "references/06-framing.md": "a3d3c235440867f9682004e118452b026db633357aba2bcf9c8e664c6410159b",
   "references/07-captions.md": "75db0f897e48fea44de1e6f43b45cab5fd6d9308258eecc56bd550b246f4b0bf",
   "references/08-motion.md": "e3e2a2850eced8201550581b2c02438b80d22f493bebdcad3bfc1f2f91d814a5",
@@ -15,5 +15,5 @@
   "references/12-correction.md": "332e99be5d56596837183c8b6fff8f740b219347e9e7b37db40716af5b8ea3ee",
   "references/acceptance.md": "4d2df65e3d1bdc4b6b22d549dd2e32a1c153423a626e131e462fa9b01567a212",
   "references/runtime-contract.md": "42758f541d0dddd9c90c229d0ab85caf6e86f73457354f3a0271bfa2bbd9a192",
-  "schemas/clip-plan.schema.json": "351d7b72cdd8f9ddb4536a17bb7bea199b693a9fc003ecdf336ad5ac852112d0"
+  "schemas/clip-plan.schema.json": "0e7c31434b0b6a6801fe29b5b5a78c7a58785c5c7a10873c88572b5c06b62e3d"
 }

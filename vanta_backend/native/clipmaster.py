@@ -14,7 +14,7 @@ from ..core.jobs import _connect
 from ..video.subtitles import SUBTITLE_PRESETS
 
 ROOT = Path(__file__).resolve().parents[1] / "vanta-clipmaster"
-TRUST = "029ebd09e10b74673c4b348ea95441806118a81f2f6dc5dea4d4336e4b5d9538"
+TRUST = "bdf273eb80a415a86c959b50178cf1f7aeb445ba4376668c87a4b026c3ae8069"
 FULL = dict(x=0, y=0, w=1, h=1)
 WEBCAM_LAYOUTS = frozenset({"top_cam", "bottom_cam", "circle_cam", "fixed_split", "dual_cam"})
 SFX_STYLES = ("whoosh", "pop", "impact", "riser", "ding")
@@ -316,6 +316,14 @@ def validate(packet, proposal):
         enable_dynamic_pan=bool(dyn.get("enable_dynamic_pan", False)),
         enable_dynamic_composition=bool(dyn.get("enable_dynamic_composition", False)) and can_auto_comp,
     )
+    if "accent_ms" in dyn:
+        at = dyn["accent_ms"]
+        require(type(at) is int and 500 <= at <= total-2000 and can_auto_comp
+                and chosen_layout == "blur_backdrop", "EDT-07")
+        framing_cfg.update(enable_dynamic_pan=False, enable_dynamic_composition=False,
+                           composition_segments=[
+                               dict(start=a/1000, end=b/1000, layout="blur_backdrop", game_zoom=z)
+                               for a, b, z in ((0, at, 1.), (at, at+1400, 1.07), (at+1400, total, 1.))])
     cap_style = plan.get("caption_style") or {}
     native_kwargs = dict(
         segments=spans, aspect=sel["aspect"], layout=chosen_layout,

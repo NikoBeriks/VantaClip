@@ -266,7 +266,7 @@ def director(categories, preferences):
     primary = "calm" if calm else categories[0]
     pace = {"calm": "slow", "epic": "fast", "funny": "accent", "unexpected": "accent",
             "emotional": "accent"}.get(primary, "natural")
-    if preferences.get("pace:"+pace, 0) < -.15:
+    if not calm and preferences.get("pace:"+pace, 0) < -.15:
         pace = "natural"
     accent = pace in ("fast", "accent")
     reason = {"calm": "Сохранить интонацию и паузы, исключить резкие эффекты.",
@@ -371,14 +371,50 @@ def preference_profile(rows):
         if not isinstance(data, dict):
             continue
         key = (row["project_id"], data.get("start_ms", row["clip_id"]))
-        if key in seen:
-            continue
-        seen.add(key)
         for group, axis in (("content", "interest"), ("editing", "editing_score")):
             value = data.get(axis)
-            if value is None:
+            if value is None or (key, group) in seen:
                 continue
+            seen.add((key, group))
             for feature in set(data.get(group, [])):
+                reason = set(data.get("reasons", []))
+                if group == "editing" and value < 3:
+                    targets = set()
+                    if "Плохие субтитры" in reason:
+                        targets.add("subtitle")
+                    if "Слишком много эффектов" in reason:
+                        targets.update(("zoom", "sfx", "stickers", "pace"))
+                    if "Неудачное кадрирование" in reason:
+                        targets.add("zoom")
+                    if targets and feature.split(":")[0] not in targets:
+                        continue
+                if group == "content" and "Неподходящая длительность" in reason and value < 3 and not feature.startswith("duration:"):
+                    continue
                 totals[feature] += (value-3)/2
                 counts[feature] += 1
     return {k: round(totals[k]/(counts[k]+6), 3) for k in sorted(counts) if counts[k] >= 3}
+
+
+FEEDBACK_REASONS = (
+    "Очень смешно", "Интересная история", "Сильные эмоции", "Хороший диалог", "Необычная ситуация",
+    "Красивый монтаж", "Скучный момент", "Потерян контекст", "Обрезана концовка",
+    "Слишком много эффектов", "Неудачное кадрирование", "Плохие субтитры", "Неподходящая длительность",
+)
+
+
+def edit_features(plan, direction):
+    layers = plan.get("layers", [])
+    shots = (plan.get("framing") or {}).get("composition_segments") or []
+    features = []
+    if direction.get("pace"):
+        features.append("pace:"+direction["pace"])
+    if plan.get("add_subtitles") and plan.get("subtitle_preset"):
+        features.append("subtitle:"+plan["subtitle_preset"])
+    features.extend("banner:"+x["preset"] for x in layers if x["kind"] == "banner")
+    if plan.get("add_zoom") or (plan.get("game_zoom") or 1) > 1 or any(x["game_zoom"] > 1 for x in shots):
+        features.append("zoom:on")
+    if any(x["kind"] == "sticker" for x in layers):
+        features.append("stickers:on")
+    if (plan.get("mix") or {}).get("cues"):
+        features.append("sfx:on")
+    return features
