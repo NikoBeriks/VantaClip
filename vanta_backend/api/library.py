@@ -124,4 +124,4 @@ def start_restore(svc, jid):
             store.update_job(jid, status="failed", error="Проверьте доступность Twitch VOD, длительность и свободное место")
         finally:
             restoring.pop(jid, None)
-    svc.api._EXECUTOR.submit(work)
+    svc.api._EXECUTOR.submit(work, _measure_job=jid)

@@ -6,6 +6,7 @@ Optimized for Windows 11 x64, NVIDIA GTX 1660 SUPER (6 GB VRAM), and 16 GB RAM.
 from __future__ import annotations
 
 import gc
+from functools import lru_cache
 import os
 import site
 import subprocess
@@ -85,6 +86,8 @@ class SequentialGPUSession:
         try:
             gc.collect()
             try:
+                if 'torch' not in sys.modules:
+                    return
                 import torch  # type: ignore
 
                 if torch.cuda.is_available():
@@ -125,6 +128,7 @@ def _query_nvidia_smi() -> tuple[str, int, int, str, int, int] | None:
         return None
 
 
+@lru_cache(maxsize=1)
 def _check_nvenc_encoders() -> tuple[bool, bool]:
     try:
         out = subprocess.check_output(
@@ -196,11 +200,8 @@ def pick_whisper_config(preferred_model: str = "medium", use_cuda: bool = True) 
     if use_cuda and status.gpu.available and status.gpu.cuda_devices > 0:
         vram_free = status.gpu.vram_free_mb
         # Sequential loading: medium (~1.5 GB in int8_float16) or large-v3-turbo (~1.8 GB in int8_float16)
-        if preferred_model == "auto":
-            model = "large-v3-turbo" if vram_free >= 2800 else "medium"
-        else:
-            model = preferred_model
+        model = "medium" if preferred_model == "auto" else preferred_model
         return (model, "cuda", "int8_float16")
     # CPU fallback
-    model = "small" if preferred_model in ("auto", "large-v3-turbo") else preferred_model
+    model = "medium" if preferred_model == "auto" else preferred_model
     return (model, "cpu", "int8")

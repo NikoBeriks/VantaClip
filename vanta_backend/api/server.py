@@ -100,7 +100,14 @@ class SharedWorker(ThreadPoolExecutor):
         self.guard = threading.Lock()
 
     def submit(self, fn, /, *args, **kwargs):
-        task = super().submit(fn, *args, **kwargs)
+        from ..core.resources import measured
+        jid = kwargs.pop("_measure_job", None)
+        if args and (fn is _run_pipeline_job or getattr(fn, "__qualname__", "") == "Queue.run"):
+            jid = args[0]
+        if jid:
+            task = super().submit(measured, store, jid, load_settings(), fn, *args, **kwargs)
+        else:
+            task = super().submit(fn, *args, **kwargs)
         with self.guard:
             self.pending.add(task)
         task.add_done_callback(self.finished)
@@ -185,6 +192,10 @@ def _run_pipeline_job(job_id: str, start_sec: float | None = None, end_sec: floa
     proj_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        from ..core.resources import guard
+        guard()
+        if job["status"] != "queued":
+            return
         store.update_job(job_id, status="running", stage="downloading", progress=0.05, message="Загрузка медиа...")
 
         # Stage 1: Ingest
@@ -653,7 +664,14 @@ def import_sources_ep(req: ImportRequest) -> dict[str, Any]:
 
 @app.get("/api/jobs")
 def list_jobs_ep() -> dict[str, Any]:
-    return {"jobs": store.list_jobs()}
+    from ..core.jobs import _connect
+    jobs = store.list_jobs()
+    with _connect(store.db_path) as db:
+        for j in jobs:
+            row = db.execute("SELECT data FROM job_metrics WHERE job_id=?", (j["id"],)).fetchone()
+            if row:
+                j["metrics"] = json.loads(row[0])
+    return {"jobs": jobs}
 
 
 @app.post("/api/jobs/{job_id}/resume")

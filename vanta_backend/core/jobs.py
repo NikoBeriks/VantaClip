@@ -67,13 +67,20 @@ def run_cancellable_subprocess(
 ) -> subprocess.CompletedProcess:
     """Run a subprocess while polling cancel_event so FFmpeg/yt-dlp can be cancelled cleanly."""
     check_cancelled(cancel_event)
+    from .resources import limits
+    threads = limits()[2]
+    flags = _NO_WINDOW
+    if cmd[0] == "ffmpeg":
+        cmd = [cmd[0], "-filter_threads", str(threads), "-filter_complex_threads", str(threads), *cmd[1:]]
+        if threads <= 2:
+            flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
         text=text,
-        creationflags=_NO_WINDOW,
+        creationflags=flags,
     )
     stderr_chunks: list[str | bytes] = []
 
@@ -81,9 +88,8 @@ def run_cancellable_subprocess(
         if proc.stderr is None:
             return
         try:
-            data = proc.stderr.read()
-            if data:
-                stderr_chunks.append(data)
+            while data := proc.stderr.read(8192):
+                stderr_chunks[:] = [data]
         except Exception:
             pass
 
@@ -283,6 +289,9 @@ class JobStore:
         return self.get_job(jid)  # type: ignore[return-value]
 
     def update_job(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
+        if "stage" in fields:
+            from .resources import stage
+            stage(fields["stage"])
         if "checkpoint" in fields:
             fields["checkpoint_json"] = json.dumps(fields.pop("checkpoint"))
         fields["updated_at"] = time.time()

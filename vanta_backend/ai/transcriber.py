@@ -124,143 +124,148 @@ def get_wav_duration(wav_path: Path) -> float:
         return wf.getnframes() / float(wf.getframerate())
 
 
-def transcribe_audio_chunked(
-    audio_path: Path,
-    project_dir: Path,
-    preferred_model: str = "medium",
-    language: str | None = "ru",
-    use_cuda: bool = True,
-    progress_cb: ProgressCb | None = None,
-    cancel_event: threading.Event | None = None,
-) -> dict[str, Any]:
-    """Transcribe WAV audio in 10-minute chunks with per-chunk disk caching."""
-    transcript_out = project_dir / "transcript.json"
-    if transcript_out.exists() and transcript_out.stat().st_size > 20:
-        try:
-            cached = json.loads(transcript_out.read_text(encoding="utf-8"))
-            if cached.get("segments") is not None:
-                if progress_cb:
-                    progress_cb(1.0, "Loaded cached transcript")
-                return cached
-        except Exception:
-            pass
+class SpeechSession:
+    """Hold one CTranslate2 model over successive analysis windows. No global VRAM cache."""
+    def __init__(self, preferred_model="medium", use_cuda=True, allow_cpu=True):
+        self.model = None
+        self.name = "medium" if preferred_model == "auto" else preferred_model
+        self.use_cuda, self.allow_cpu = use_cuda, allow_cpu
+        self.device = "cached"
+        self.batch = 1
+        self.lock = SequentialGPUSession("Whisper")
 
-    chunks_dir = project_dir / "transcript_chunks"
-    chunks_dir.mkdir(parents=True, exist_ok=True)
-    total_dur = get_wav_duration(audio_path)
-    num_chunks = max(1, int(np.ceil(total_dur / CHUNK_SECONDS)))
+    def __enter__(self):
+        self.lock.__enter__()
+        return self
 
-    model_name, device, compute_type = pick_whisper_config(preferred_model, use_cuda=use_cuda)
-    all_segments: list[dict[str, Any]] = []
-    detected_lang = language or "ru"
+    def __exit__(self, *exc):
+        self.model = None
+        self.lock.__exit__(*exc)
 
-    # Determine which chunks still need processing
-    missing = [i for i in range(num_chunks) if not (chunks_dir / f"chunk_{i:04d}.json").exists()]
-
-    if missing:
-        check_cancelled(cancel_event)
+    def load(self, notify, fallback=False):
+        from ..core.resources import limits, guard
+        from ..core.hardware import _query_nvidia_smi
+        guard()
         register_cuda_dlls()
         install_faster_whisper_audio_patch()
-        with SequentialGPUSession("faster-whisper"):
-            from faster_whisper import WhisperModel
+        from faster_whisper import WhisperModel
+        name, device, compute = pick_whisper_config(self.name, self.use_cuda and not fallback)
+        gpu = _query_nvidia_smi() if device == "cuda" else None
+        if gpu and gpu[2] < 1800:
+            device, compute = "cpu", "int8"
+        if device == "cpu" and self.use_cuda:
+            if not self.allow_cpu:
+                raise RuntimeError("CUDA недоступна. Разрешите резервный режим CPU или освободите видеопамять.")
+            notify("CUDA недоступна или мало VRAM. Whisper " + name + " продолжит на CPU.")
+        else:
+            notify(f"Whisper {name} · {device} · {compute}")
+        self.device = device
+        self.batch = min(limits()[1], 8 if gpu and gpu[2] >= 4800 else 4 if gpu and gpu[2] >= 3400 else 1)
+        self.model = WhisperModel(name, device=device, compute_type=compute, cpu_threads=limits()[2])
 
-            if progress_cb:
-                progress_cb(0.05, f"Loading Whisper {model_name} ({device}/{compute_type})...")
+    def recognize(self, audio, language, notify, cancel):
+        from ..core.resources import guard
+        from ..core.hardware import _query_nvidia_smi
+        guard(cancel, notify)
+        while True:
+            check_cancelled(cancel)
             try:
-                model = WhisperModel(model_name, device=device, compute_type=compute_type)
-            except Exception:
-                # Fallback to CPU int8 if CUDA init fails
-                model_name, device, compute_type = ("small", "cpu", "int8")
-                model = WhisperModel(model_name, device=device, compute_type=compute_type)
+                if self.model is None:
+                    self.load(notify)
+                gpu = _query_nvidia_smi() if self.device == "cuda" else None
+                if gpu and gpu[2] < 900:
+                    self.batch = 1
+                runner = self.model
+                options = {}
+                if self.batch > 1:
+                    from faster_whisper import BatchedInferencePipeline
+                    runner = BatchedInferencePipeline(model=self.model)
+                    options["batch_size"] = self.batch
+                notify(f"Whisper {self.name} · {self.device.upper()} · batch {self.batch}")
+                segments, info = runner.transcribe(audio, language=None if language == "auto" else language,
+                    beam_size=5, word_timestamps=True, vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms":400, "min_speech_duration_ms":80,
+                                    "speech_pad_ms":350}, **options)
+                items = []
+                for item in segments:
+                    check_cancelled(cancel)
+                    items.append(item)
+                return items, info.language
+            except (RuntimeError, MemoryError) as exc:
+                from ..core.jobs import JobCancelledError
+                if isinstance(exc, JobCancelledError) or self.device != "cuda":
+                    raise
+                if self.batch > 1 and "memory" in str(exc).lower():
+                    self.batch //= 2
+                    continue
+            runner = segments = self.model = None
+            gc.collect()
+            self.load(notify, fallback=True)
 
-            try:
-                for idx in range(num_chunks):
-                    check_cancelled(cancel_event)
-                    chunk_file = chunks_dir / f"chunk_{idx:04d}.json"
-                    if chunk_file.exists():
-                        continue
-                    t0 = idx * CHUNK_SECONDS
-                    audio_arr, _sr = _read_wav_chunk(audio_path, t0, CHUNK_SECONDS)
-                    if len(audio_arr) < 1600:
-                        chunk_file.write_text(json.dumps({"segments": [], "language": detected_lang}), encoding="utf-8")
-                        continue
 
+def transcribe_audio_chunked(
+    audio_path: Path, project_dir: Path, preferred_model: str = "medium",
+    language: str | None = "ru", use_cuda: bool = True, progress_cb: ProgressCb | None = None,
+    cancel_event: threading.Event | None = None, session: SpeechSession | None = None,
+    allow_cpu: bool = True, identity: str | None = None,
+) -> dict[str, Any]:
+    from contextlib import nullcontext
+    from ..native.bridge import atomic
+    from ..native import media
+    from hashlib import sha256
+    stat = audio_path.stat()
+    key = sha256(json.dumps([identity or [stat.st_size, stat.st_mtime_ns], preferred_model, language, 2]).encode()).hexdigest()
+    total = get_wav_duration(audio_path)
+    output = media.local(project_dir / "transcript.json")
+
+    def read(path, legacy=False):
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data.get("segments"), list):
+                    return
+                if data.get("cache_key") == key or (legacy and "cache_key" not in data and
+                    data.get("model") == preferred_model and language in ("auto", None, data.get("language"))
+                    and abs(data.get("duration",0)-total) < .1 and path.stat().st_mtime_ns >= stat.st_mtime_ns):
+                    return data
+        except (ValueError, TypeError, AttributeError):
+            return
+
+    cached = read(output, not identity)
+    if cached:
+        if progress_cb:
+            progress_cb(1, "Транскрипт загружен из кэша")
+        return cached
+    chunks = media.local(project_dir / "transcript_chunks")
+    chunks.mkdir(exist_ok=True)
+    count = max(1, int(np.ceil(total/CHUNK_SECONDS)))
+    all_segments = []
+    detected = language
+    with (nullcontext(session) if session else SpeechSession(preferred_model,use_cuda,allow_cpu)) as engine:
+        for idx in range(count):
+            check_cancelled(cancel_event)
+            path = media.local(chunks / f"chunk_{idx:04d}.json")
+            data = read(path)
+            if not data:
+                offset = idx * CHUNK_SECONDS
+                audio, _ = _read_wav_chunk(audio_path, offset, CHUNK_SECONDS)
+
+                def notify(msg):
                     if progress_cb:
-                        progress_cb(0.1 + 0.85 * (idx / num_chunks), f"Transcribing chunk {idx + 1}/{num_chunks}...")
+                        progress_cb(idx/count, f"{idx+1}/{count} · {msg}")
 
-                    try:
-                        segs_iter, info = model.transcribe(
-                            audio_arr,
-                            language=language if language and language != "auto" else None,
-                            word_timestamps=True,
-                            vad_filter=True,
-                            vad_parameters={"min_silence_duration_ms": 400},
-                            beam_size=5,
-                        )
-                        raw_segs = list(segs_iter)
-                    except Exception:
-                        # Runtime CUDA DLL error (e.g. cublas) -> fall back to CPU int8
-                        del model
-                        gc.collect()
-                        model_name, device, compute_type = ("small", "cpu", "int8")
-                        model = WhisperModel(model_name, device=device, compute_type=compute_type)
-                        segs_iter, info = model.transcribe(
-                            audio_arr,
-                            language=language if language and language != "auto" else None,
-                            word_timestamps=True,
-                            vad_filter=True,
-                            vad_parameters={"min_silence_duration_ms": 400},
-                            beam_size=5,
-                        )
-                        raw_segs = list(segs_iter)
-
-                    if getattr(info, "language", None):
-                        detected_lang = info.language
-
-                    chunk_segs: list[dict[str, Any]] = []
-                    for s in raw_segs:
-                        words = [
-                            {
-                                "word": w.word,
-                                "start": round(t0 + float(w.start), 3),
-                                "end": round(t0 + float(w.end), 3),
-                                "prob": round(float(getattr(w, "probability", 1.0)), 3),
-                            }
-                            for w in (s.words or [])
-                        ]
-                        chunk_segs.append(
-                            {
-                                "start": round(t0 + float(s.start), 3),
-                                "end": round(t0 + float(s.end), 3),
-                                "text": s.text.strip(),
-                                "words": words,
-                            }
-                        )
-                    chunk_file.write_text(
-                        json.dumps({"segments": chunk_segs, "language": detected_lang}, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
-                    del audio_arr
-                    gc.collect()
-            finally:
-                del model
-                gc.collect()
-
-    for idx in range(num_chunks):
-        chunk_file = chunks_dir / f"chunk_{idx:04d}.json"
-        if chunk_file.exists():
-            data = json.loads(chunk_file.read_text(encoding="utf-8"))
-            all_segments.extend(data.get("segments", []))
-            detected_lang = data.get("language") or detected_lang
-
-    result = {
-        "language": detected_lang,
-        "model": model_name,
-        "device": device,
-        "duration": round(total_dur, 3),
-        "segments": all_segments,
-    }
-    transcript_out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    if progress_cb:
-        progress_cb(1.0, f"Transcription complete ({len(all_segments)} segments)")
+                segments, detected = engine.recognize(audio,language,notify,cancel_event)
+                rows = [dict(start=round(offset+s.start,3), end=round(offset+s.end,3), text=s.text.strip(),
+                             words=[dict(word=w.word,start=round(offset+w.start,3),end=round(offset+w.end,3),
+                                         prob=round(float(w.probability),3)) for w in s.words or []]) for s in segments]
+                data = dict(segments=rows, language=detected, cache_key=key)
+                atomic(path,json.dumps(data,ensure_ascii=False).encode())
+                del audio
+            all_segments.extend(data["segments"])
+            detected = data.get("language") or detected
+            if progress_cb:
+                progress_cb((idx+1)/count, f"Речь · {idx+1}/{count} · {engine.device.upper()}")
+        result = dict(language=detected, model=engine.name, device=engine.device,
+                      duration=round(total,3), segments=all_segments, cache_key=key)
+    atomic(output,json.dumps(result,ensure_ascii=False).encode())
     return result

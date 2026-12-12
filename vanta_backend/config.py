@@ -30,6 +30,10 @@ def ensure_dirs() -> None:
 
 
 DEFAULT_SETTINGS: dict = {
+    "performance_mode": "balanced",
+    "stream_cache_mb": 768,
+    "whisper_cpu_fallback": True,
+    "gpu_decode": False,
     "ai_mode": "hybrid",  # local | hybrid | cloud
     "free_only": True,  # strict Free Only mode: local models + verified free Gemini multimodal API
     "ai_provider": "gemini",  # gemini | openai | anthropic | openrouter | ollama | lmstudio | custom
