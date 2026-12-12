@@ -389,6 +389,7 @@ def _pipeline(
     consent_cloud_text: bool = False,
     consent_cloud_media: bool = False,
     include_audio: bool = False,
+    categories: list[str] | None = None,
     enable_captions: bool = True,
     enable_sfx: bool = True,
     enable_brand: bool = True,
@@ -559,7 +560,7 @@ def _pipeline(
     preferences = cp.setdefault("moment_preferences", semantics.preference_profile(store.list_clip_feedback()))
     candidates, local_rejections = ([], {}) if "ranking" in cp else semantics.discover(
         tr_segments, events, raw_candidates, duration, max_candidates, preferences,
-        lambda: check_cancelled(cancel_event))
+        lambda: check_cancelled(cancel_event), categories=categories)
     cp.setdefault("local_rejections", local_rejections)
     persist()
     stage_timings["local_discovery_ms"] = round((time.monotonic() - t0) * 1000)
@@ -647,6 +648,8 @@ def _pipeline(
         evaluated = []
         for candidate in candidates:
             item, rejection = semantics.finalize(candidate, evaluations.get(candidate["cand_id"]), preferences)
+            if item and categories and not set(item["categories"]).intersection(categories):
+                rejection = "Вне выбранных категорий"
             if rejection:
                 rejected_candidates.append(dict(cand_id=candidate["cand_id"], start=candidate["start"],
                                                 end=candidate["end"], reject_rule="HLT-02", reject_reason=rejection))

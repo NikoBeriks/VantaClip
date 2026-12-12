@@ -101,6 +101,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ rating, project_id: project_id || null, features: features || null }),
     }),
+  preferences: () => req<any>('/api/intelligence/preferences'),
+  resetPreferences: () => req<any>('/api/intelligence/preferences/reset', { method: 'POST' }),
+  rateMoment: (id: string, value: Record<string, unknown>) =>
+    req<any>('/api/clips/' + encodeURIComponent(id) + '/feedback', { method: 'POST', body: JSON.stringify(value) }),
   intelligenceStatus: () => req<any>('/api/intelligence/status'),
   saveClip: (body: Record<string, unknown>) =>
     req<any>('/api/clips', { method: 'POST', body: JSON.stringify(body) }),
@@ -143,6 +147,8 @@ export const api = {
     max_clips?: number
     consent_cloud_text?: boolean
     consent_cloud_media?: boolean
+    include_audio?: boolean
+    categories?: string[]
     enable_captions?: boolean
     enable_sfx?: boolean
     enable_brand?: boolean

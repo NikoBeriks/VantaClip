@@ -28,7 +28,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   const [aspect,setAspect] = useState<'9:16'|'16:9'|'1:1'>('9:16')
   const [max,setMax] = useState(3)
   const [options,setOptions] = useState({auto_render:true,enable_captions:true,enable_sfx:true,
-    enable_dynamic_framing:true,enable_brand:true,consent_cloud_text:false,consent_cloud_media:false})
+    enable_dynamic_framing:true,enable_brand:true,include_audio:false,consent_cloud_text:false,consent_cloud_media:false})
   const [jobs,setJobs] = useState<JobItem[]>([])
   const [more,setMore] = useState(false)
   const [error,setError] = useState('')
@@ -111,6 +111,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
             {toggle('enable_dynamic_framing','Динамическое кадрирование')}{toggle('enable_brand','Автоматически добавлять Twitch-баннер')}
             {toggle('consent_cloud_text','Разрешаю передачу текста выбранной модели Free Only')}
             {options.consent_cloud_text && toggle('consent_cloud_media','Разрешаю передать также кадры')}
+            {options.consent_cloud_text && options.consent_cloud_media && toggle('include_audio','Разрешаю до двух аудиофрагментов по 12 с из полной записи')}
           </>}
         </div>
         <textarea rows={3} value={batch} placeholder="Дополнительные ссылки или пути, по одному в строке"

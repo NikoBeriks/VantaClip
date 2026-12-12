@@ -157,7 +157,7 @@ def _local(rows, evidence, beats, flags):
     return cats, axes, reason
 
 
-def discover(segments, events, seeds, duration, limit, preferences, check):
+def discover(segments, events, seeds, duration, limit, preferences, check, categories=None):
     """Scan all ASR, including low-energy regions absent from detector top-k."""
     rows = sorted((r for r in segments if r.get("text", "").strip() and 0 <= r["start"] < r["end"] <= duration),
                   key=lambda r: r["start"])
@@ -196,6 +196,8 @@ def discover(segments, events, seeds, duration, limit, preferences, check):
                        open_story="setup" in beats and "resolution" not in beats, sampled=sampled)
         hint = min(3, len({e["kind"] for e in evidence} - {"asr"}))
         priority = score + 5*narrative + hint - 25*bool(rejection)
+        if categories and set(categories).intersection(cats):
+            priority += 100
         item = dict(start=a, end=b, score=score, cm_score=score, categories=cats, axes=axes, evidence=evidence,
                     beats=beats, pauses=pauses, context=context, text=text[:650], local_reject=rejection,
                     priority=priority, game=(seed or {}).get("game", "auto"))

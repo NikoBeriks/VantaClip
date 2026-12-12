@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useFeedback, MomentFeedback } from './MomentFeedback'
 import { ClipPlayer } from './ClipPlayer'
 import { api, clipUrl } from '../api'
 import { ClipItem } from '../types'
@@ -10,6 +11,7 @@ interface Props {
 }
 
 export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props) {
+  const history = useFeedback()
   const [clips, setClips] = useState<ClipItem[]>([])
   const [activePreview, setActivePreview] = useState<ClipItem | null>(null)
   const [qcMap, setQcMap] = useState<Record<string, any>>({})
@@ -130,6 +132,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                 <div style={{ fontSize: 11, color: 'var(--muted)' }}>
                   {c.project_title || c.project_id} · {c.aspect} · {(c.end_time - c.start_time).toFixed(1)}s
                 </div>
+                <MomentFeedback history={history} id={c.id} project={c.project_id} />
                 {qc && (
                   <div className={`badge ${qc.ok ? 'ok' : ''}`}>
                     {qc.ok ? `QC OK · ${qc.mean_volume_db} dB` : `QC: ${(qc.issues || []).join(', ')}`}
@@ -149,7 +152,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                   </button>
                   <button onClick={() => action(c.id,'export')}>Экспорт
                   </button>
-                  <button
+                  {!history.profile.ratings[c.id] && <><button
                     className={`btn ${ratings[c.id] === 1 ? 'primary' : ''}`}
                     style={{ fontSize: 11, padding: '6px 9px' }}
                     title="Нравится этот клип"
@@ -164,7 +167,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                     onClick={() => rate(c, -1)}
                   >
                     👎
-                  </button>
+                  </button></>}
                   <button className="btn" style={{ fontSize: 11, padding: '6px 10px', color: 'var(--err)' }} onClick={() => delClip(c.id)}>
                     Удалить
                   </button>

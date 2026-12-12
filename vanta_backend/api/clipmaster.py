@@ -131,6 +131,8 @@ class AutoStreamRequest(Model):
     consent_cloud_text: bool = False
     consent_cloud_media: bool = False
     include_audio: bool = False
+    categories: list[Literal["funny", "story", "emotional", "sad", "dialogue", "epic",
+                             "heartfelt", "unexpected", "insight"]] = Field(default_factory=list, max_length=9)
     enable_captions: bool = True
     enable_sfx: bool = True
     enable_brand: bool = True

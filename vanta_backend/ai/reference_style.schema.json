@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClipMaster authorized reference style profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "authorization_id", "structure", "pacing", "composition", "captions", "effects", "branding"],
+  "properties": {
+    "version": { "const": "1.0" },
+    "authorization_id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" },
+    "structure": {
+      "type": "array", "maxItems": 16,
+      "items": { "enum": ["setup", "context", "development", "conflict", "turn", "resolution", "reaction"] }
+    },
+    "pacing": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "cuts_per_minute": { "type": "number", "minimum": 0, "maximum": 600 },
+        "scene_duration_ms": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/ms" } },
+        "median_pause_before_punchline_ms": { "$ref": "#/$defs/ms" },
+        "median_reaction_ms": { "$ref": "#/$defs/ms" }
+      }
+    },
+    "composition": { "enum": ["wide", "center", "split", "adaptive", "unknown"] },
+    "captions": { "enum": ["none", "phrase", "word_highlight", "pill", "unknown"] },
+    "effects": {
+      "type": "array", "maxItems": 5, "uniqueItems": true,
+      "items": { "enum": ["zoom", "fade", "sfx", "stickers", "pan"] }
+    },
+    "branding": { "enum": ["none", "compact", "persistent", "intermittent", "unknown"] }
+  },
+  "$defs": { "ms": { "type": "integer", "minimum": 0, "maximum": 300000 } }
+}
