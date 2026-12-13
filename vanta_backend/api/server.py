@@ -239,6 +239,9 @@ def _legacy_pipeline(job_id, start_sec, end_sec, auto_render, cancel):
                 game_hint=ing["game_hint"] if proj.get("game_hint", "auto") == "auto" else proj["game_hint"],
             )
             checkpoint["ingested"] = True
+            checkpoint["author"] = ing.get("author") or {}
+            if checkpoint["author"]:
+                bridge.atomic(proj_dir/"author.json",json.dumps(checkpoint["author"],ensure_ascii=False).encode())
             checkpoint["chapters"] = ing.get("chapters", [])
             store.update_job(job_id, checkpoint=checkpoint, progress=0.30)
 
@@ -267,6 +270,8 @@ def _legacy_pipeline(job_id, start_sec, end_sec, auto_render, cancel):
             return
         store.update_job(job_id, stage="analyzing", progress=0.70, message="9-этапный интеллектуальный анализ диалогов, юмора и кадров...")
         profile = load_profile()
+        if proj["platform"]=="twitch":
+            profile = dict(profile,twitch_nick=(checkpoint.get("author") or {}).get("login",""))
         if not checkpoint.get("analyzed"):
             chat_heat = analyze_chat_heatmap(Path(proj["chat_path"]), float(proj["duration"] or 0.0))
             analysis = analyze_moments(
@@ -322,6 +327,8 @@ def _legacy_pipeline(job_id, start_sec, end_sec, auto_render, cancel):
                         clip_title=meta["title"],
                     )
                 timeline = {
+                    "author": checkpoint.get("author"),
+                    "moment_category": m.get("moment_category") or m.get("category"),
                     "template": (tpl_obj or {}).get("id", "vanta_obsidian"),
                     "subtitle_preset": sub_preset,
                     "subtitle_scale": sub_scale,
@@ -1027,6 +1034,10 @@ def save_clip_ep(req: ClipSaveRequest) -> dict[str, Any]:
         aspect=req.aspect,
         layout=req.layout,
         timeline=req.timeline,
+        export_path=existing.get("export_path") if existing else None,
+        thumbnail_path=existing.get("thumbnail_path") if existing else None,
+        score=existing["score"] if existing else 0.,
+        reasons=existing["reasons"] if existing else [],
     )
     return {"clip": clip, "warnings": warnings}
 
@@ -1044,8 +1055,7 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     if not proj or not proj.get("video_path") or not Path(proj["video_path"]).is_file():
         raise HTTPException(
             409,
-            "Исходное видео проекта удалено (проект завершён или исходник перемещён). "
-            "Повторный рендер невозможен, но готовый MP4 клипа сохранён и доступен для просмотра.",
+            "Откройте клип в Studio и сохраните монтаж на основе чистого фрагмента или готового MP4.",
         )
     tr = json.loads(Path(proj["transcript_path"]).read_text(encoding="utf-8")) if proj.get("transcript_path") and Path(proj["transcript_path"]).is_file() else {"segments": []}
     tl_existing = dict(clip.get("timeline") or {})

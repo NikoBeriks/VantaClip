@@ -12,7 +12,7 @@ export type Plan={
   subtitle_scale:number,subtitle_preset:string,bottom:number|null,framing:Record<string,any>,
   mix:{normalize_audio:boolean,denoise_audio:boolean,volume_gain:number,cues:{style:string,at:number}[]}
 }
-export type Doc={schema_version:2,base_kind:'clean'|'baked',title:string,plan:Plan,layers:Layer[],captions:Line[],
+export type Doc={schema_version:2,base_kind:'clean'|'baked',title:string,plan:Plan,layers:Layer[],captions:Line[],music?:string|null,music_volume:number,
   caption_style:Record<string,any>,safe_zone:string,framing_mode:string,locked:boolean,manual:string[],censor:boolean}
 export const id=()=>crypto.randomUUID().replaceAll('-','')
 export const total=(p:Plan)=>round(p.segments.reduce((n,s)=>n+s.end-s.start,0))

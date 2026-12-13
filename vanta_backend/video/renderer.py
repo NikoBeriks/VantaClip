@@ -772,7 +772,8 @@ def render_clip(
             )
         if studio:
             # One stable z-order across every visual track. Label indices are input IDs.
-            resolved_overlays = resolve_overlay_placeholders(overlays or [],load_profile(),clip_title=clip_title)
+            # Studio freezes template substitutions when adding a layer.
+            resolved_overlays = list(overlays or [])
             bnr_boxes = []
             surfaces = [(kind,l) for kind,items in (("banner",cur_banners),("sticker",stickers),("overlay",resolved_overlays))
                         for l in items or []]

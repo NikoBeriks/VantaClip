@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { api } from '../api'
 import { JobItem } from '../types'
 
@@ -29,6 +29,8 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   const [source,setSource] = useState('')
   const [batch,setBatch] = useState('')
   const [prefs]=useState(preferences)
+  const touched=useRef(false)
+  const writes=useRef(Promise.resolve())
   const [smart,setSmart] = useState(prefs.smart)
   const [classic,setClassic] = useState(false)
   const [game,setGame] = useState(prefs.game)
@@ -37,10 +39,26 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   const [options,setOptions] = useState({...defaults.options,...prefs.options,consent_cloud_text:false,consent_cloud_media:false})
   const [meta,setMeta]=useState<any>()
   const [nick,setNick]=useState('')
+  useEffect(()=>{
+    let closed=false
+    fetch('/api/native/studio/choices').then(r=>r.json()).then(data=>{
+      if(!closed&&!touched.current&&data.options){
+        setSmart(data.smart);setAspect(data.aspect);setMax(data.max);setGame(data.game)
+        setOptions(o=>({...o,...data.options}))
+      }
+    }).catch(()=>{})
+    return ()=>{closed=true}
+  },[])
   const vod=/^https:\/\/(?:www\.)?twitch\.tv\/videos\/(\d{1,20})(?:[?#].*)?$/.exec(source.trim())?.[1]
   useEffect(()=>{
     const {consent_cloud_text,consent_cloud_media,...saved}=options
-    try{localStorage.setItem('vanta.create',JSON.stringify({smart,aspect,max,game,options:saved}))}catch{}
+    if(!touched.current)return
+    const body=JSON.stringify({smart,aspect,max,game,options:saved})
+    try{localStorage.setItem('vanta.create',body)}catch{}
+    writes.current=writes.current.then(async()=>{
+      const r=await fetch('/api/native/studio/choices',{method:'POST',headers:{'Content-Type':'application/json'},body})
+      if(!r.ok)throw Error()
+    }).catch(()=>setError('Не удалось запомнить настройки. Обработку можно продолжить.'))
   },[smart,aspect,max,game,options])
   useEffect(()=>{
     setMeta(undefined);setNick('')
@@ -102,7 +120,9 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   const ordered = [...jobs.filter(active),...jobs.filter(j=>!active(j))]
   return <section className="workspace">
     <h1>Новая нарезка</h1>
-    <form className="ingest" onSubmit={e=>{e.preventDefault(); void submit()}}>
+    <form className="ingest" onChangeCapture={e=>{if((e.target as HTMLElement).closest('select,input[type=checkbox],details input'))touched.current=true}}
+      onClickCapture={e=>{if((e.target as HTMLElement).closest('button'))touched.current=true}}
+      onSubmit={e=>{e.preventDefault(); void submit()}}>
       <div className="row source-row">
         <input aria-label="Ссылка на запись или путь" placeholder="Ссылка на запись Twitch или путь к видео"
           value={source} onChange={e=>setSource(e.target.value)}/>

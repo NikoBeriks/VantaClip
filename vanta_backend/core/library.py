@@ -238,6 +238,15 @@ def apply(store, ids, action, token):
             except TypeError:
                 guard()
             for pid in ids:
+                if action == "discard_sources":
+                    ensure(not db.execute("""SELECT 1 FROM clips WHERE project_id=? AND
+                        json_extract(timeline_json,'$.editor_document') IS NOT NULL AND
+                        json_extract(timeline_json,'$.export_version') IS NOT json_extract(timeline_json,'$.native_version')""",
+                        (pid,)).fetchone(),"Сначала экспортируйте все изменения Studio")
+                    if _has_table(db,"studio_drafts"):
+                        ensure(not db.execute("""SELECT 1 FROM studio_drafts d JOIN clips c ON d.clip_id=c.id
+                              WHERE c.project_id=? AND d.revision=coalesce(json_extract(c.timeline_json,'$.native_version'),0)""",
+                              (pid,)).fetchone(),"Сначала сохраните черновики Studio")
                 validate_outputs(store, db, pid, handles)
         op = uuid4().hex
         db.execute("INSERT INTO file_operations VALUES(?,?,?,?)", (op, "prepared", json.dumps(manifest), time.time()))

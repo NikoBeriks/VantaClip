@@ -8,18 +8,44 @@ import time
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
+from typing import Literal
 
-from ..config import EXPORTS_DIR, PROJECTS_DIR
+from ..config import DATA_DIR, EXPORTS_DIR, PROJECTS_DIR
 from ..core import fragments
 from ..core.jobs import _connect
 from ..native import document, editing, media
 from ..native.contract import Fault, Plan, require
+from ..native.clipmaster import allowed_music_assets
 from ..video.banners import render_banner_png
 from ..video.layouts import get_canvas_dimensions
 from .playback import MediaResponse, export_file
 
 router = APIRouter(prefix="/api/native/studio")
+
+
+class Choices(BaseModel):
+    smart: bool = True
+    aspect: Literal["9:16","16:9","1:1"] = "9:16"
+    max: int = Field(default=3,ge=1,le=8)
+    game: str = Field(default="auto",max_length=64)
+    options: dict[Literal["enable_captions","enable_brand","enable_sfx","enable_dynamic_framing","auto_render"],bool]
+
+
+@router.get("/choices")
+def read_choices():
+    path = media.local(DATA_DIR/"creation.json")
+    try:
+        return Choices.model_validate_json(path.read_bytes()) if path.is_file() else {}
+    except (OSError,ValueError):
+        return {}
+
+
+@router.post("/choices")
+def save_choices(choices: Choices):
+    from ..native.bridge import atomic
+    atomic(media.local(DATA_DIR/"creation.json"),choices.model_dump_json().encode())
+    return {"ok":True}
 
 
 @contextmanager
@@ -78,7 +104,11 @@ def open_document(cid: str, request: Request):
         tl = c["timeline"]
         tr = {} if tl.get("editor_document") and tl.get("base_kind")==kind else media.load(p,"transcript.json",{})
         doc = document.migrate(c,kind,limit-origin,tr)
+        with _connect(store.db_path) as db:
+            row = db.execute("""SELECT body FROM studio_drafts WHERE clip_id=? AND revision=?
+                              ORDER BY updated DESC LIMIT 1""",(cid,editing.version(c))).fetchone()
         return dict(document=doc, version=editing.version(c), origin=origin, limit=limit,
+                    draft=json.loads(row[0]) if row else None, music=list(allowed_music_assets()),
                     export=bool(c.get("export_path")), author=tl.get("author") or media.load(p,"author.json",{}),
                     category=tl.get("moment_category"), size=path.stat().st_size,
                     width=info["width"],height=info["height"], assets=editing.saved_assets(),
@@ -111,8 +141,26 @@ def banner(preset: str, nick: str, aspect: str, scale: float=1., bg_color: str="
         return Response(buf.getvalue(),media_type="image/png")
 
 
+@router.post("/{cid}/draft")
+def draft(cid: str, expected: int, session: str, sequence: int, payload: dict, request: Request):
+    store = request.app.state.gateway.service.store
+    with errors(), _connect(store.db_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        require(media.PROJECT_ID_RE.fullmatch(session) and db.execute(
+            "SELECT 1 FROM clips WHERE id=? AND coalesce(json_extract(timeline_json,'$.native_version'),0)=?",
+            (cid,expected)).fetchone(),"version_conflict","Уже есть новая версия. Текущий черновик остался в окне.")
+        body = json.dumps(payload,ensure_ascii=False,allow_nan=False)
+        require(len(body)<=2_000_000,"draft_size")
+        db.execute("""INSERT INTO studio_drafts VALUES(?,?,?,?,?,?)
+                      ON CONFLICT(clip_id,session) DO UPDATE SET revision=excluded.revision,
+                      sequence=excluded.sequence,body=excluded.body,updated=excluded.updated
+                      WHERE excluded.sequence > studio_drafts.sequence""",
+                   (cid,session,expected,sequence,body,time.time()))
+        return {"ok":True}
+
+
 @router.post("/{cid}/save")
-def save(cid: str, expected: int, payload: dict, request: Request):
+def save(cid: str, expected: int, payload: dict, request: Request, session: str="", sequence: int=0):
     with errors():
         store = request.app.state.gateway.service.store
         c,p = target(store,cid,expected)
@@ -132,7 +180,7 @@ def save(cid: str, expected: int, payload: dict, request: Request):
                         end_time=max(s["end"] for s in plan["segments"]),
                         score=c["score"],reasons=c["reasons"],aspect=plan["aspect"],layout=plan["layout"],
                         timeline=tl,export_path=c.get("export_path"),thumbnail_path=c.get("thumbnail_path"),
-                        expected_version=expected or None)
+                        expected_version=expected or None,draft=(session,sequence))
         return dict(version=expected+1)
 
 

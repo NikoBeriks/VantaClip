@@ -842,6 +842,9 @@ def _pipeline(
                     enable_motion=enable_motion,
                     enable_dynamic_framing=enable_dynamic_framing,
                 )
+                if VOD.fullmatch(source):
+                    # A saved global handle is not evidence that it owns this VOD.
+                    clip_plan["brand_profile_id"] = None
                 proposal = {
                     "selection": sel_obj,
                     "snapshot": packet["snapshot"],

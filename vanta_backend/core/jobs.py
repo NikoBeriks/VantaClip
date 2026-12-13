@@ -186,6 +186,11 @@ class JobStore:
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS studio_drafts (
+                    clip_id TEXT REFERENCES clips(id) ON DELETE CASCADE,
+                    session TEXT, revision INTEGER, sequence INTEGER, body TEXT, updated REAL,
+                    PRIMARY KEY(clip_id,session)
+                );
                 CREATE TABLE IF NOT EXISTS project_archive (
                     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
                     archived_at REAL NOT NULL
@@ -348,7 +353,7 @@ class JobStore:
                   reasons: list[str] | None = None, aspect: str = "9:16", layout: str = "split",
                   description: str = "", timeline: dict | None = None, export_path: str | None = None,
                   thumbnail_path: str | None = None, clip_id: str | None = None,
-                  expected_version: int | None = None, edit_receipt=None) -> dict[str, Any]:
+                  expected_version: int | None = None, edit_receipt=None, draft=None) -> dict[str, Any]:
         cid = clip_id or uuid.uuid4().hex[:12]
         now = time.time()
         with _DB_LOCK, _connect(self.db_path) as conn:
@@ -362,6 +367,14 @@ class JobStore:
                 conn.execute("INSERT INTO clipmaster_edits VALUES(?,?,?,?,?)",
                              (key, fingerprint, receipt, cid, row[0] if row else None))
             current = json.loads(row[0]).get("native_version") if row else None
+            if draft:
+                if not row:
+                    raise ValueError("Нарезка уже удалена")
+                session, sequence = draft
+                conn.execute("DELETE FROM studio_drafts WHERE clip_id=? AND session=? AND sequence<=?",
+                             (cid,session,sequence))
+                conn.execute("UPDATE studio_drafts SET revision=? WHERE clip_id=? AND session=? AND revision=?",
+                             ((expected_version or 0)+1,cid,session,expected_version or 0))
             if current != expected_version or (row and not clip_id):
                 raise ValueError("Clip revision conflict")
             conn.execute(

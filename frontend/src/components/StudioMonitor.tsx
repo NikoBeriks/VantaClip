@@ -86,6 +86,8 @@ export const StudioMonitor=forwardRef<Transport,Props>(function StudioMonitor({d
           if(Math.abs(now-clock.current)>.03){clock.current=now;onTime(now)}
         }
         paint(canvas.current,v,g,quality)
+        const picker=v.closest('.studio-mid')?.querySelector<HTMLCanvasElement>('.source-frame')
+        if(picker&&v.readyState>=2)picker.getContext('2d')?.drawImage(v,0,0,picker.width,picker.height)
       }
       if(!v.paused)frame=requestAnimationFrame(draw)
     }

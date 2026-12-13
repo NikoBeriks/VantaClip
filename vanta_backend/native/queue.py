@@ -406,6 +406,11 @@ class Queue:
             plan = editing.validate(plan, p["duration"])
         video = media.video(p, self.service.roots())
         opts = editing.render_args(plan, media.load(p, "transcript.json", {}) if plan["add_subtitles"] else {})
+        if c["timeline"].get("editor_document"):
+            from . import document
+            require(c["timeline"].get("base_kind")=="clean","studio_base_required")
+            timeline = document.rebase(c,plan,"preview",{},p["duration"]) if preview else c["timeline"]
+            opts = document.options(timeline["editor_document"],0.,p["duration"])
         if plan["mix"]["cues"]:
             for key in ("whoosh", "pop", "impact", "riser", "ding"):
                 media.local(SFX_DIR / (key+".wav"))

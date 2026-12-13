@@ -450,7 +450,8 @@ def operate(store, project, c, name, args, transcript, receipt=None):
     if name == "create_clip":
         plan = Plan(segments=[dict(start=args["start"], end=args["end"])]).model_dump()
     else:
-        plan = read_plan(c)
+        from copy import deepcopy
+        plan = deepcopy(read_plan(c))
         if name in ("get_clip", "get_timeline", "preview_clip"):
             return dict(**summary(c), plan=plan, seconds=duration(plan["segments"]),
                         legacy_projection=not version(c))
@@ -514,6 +515,18 @@ def operate(store, project, c, name, args, transcript, receipt=None):
     plan = validate(plan, project["duration"])
     new = name in ("create_clip", "duplicate_clip")
     tl = dict(native_plan=plan, native_version=1 if new else version(c)+1, **project_to_studio(plan))
+    if c and c["timeline"].get("editor_document"):
+        from .document import rebase
+        require(c["timeline"].get("base_kind")!="baked","studio_base_required",
+                "Монтаж поверх MP4 доступен в Studio. Исходная шкала проекта отличается.")
+        tl = rebase(c,plan,name,args,project["duration"])
+        if new:
+            tl["editor_document"]["title"] = args["title"]
+        tl.update(native_version=1 if new else version(c)+1)
+        tl.pop("native_clipmaster",None)
+        for k,v in project_to_studio(tl["native_plan"]).items():
+            if k not in ("banners","stickers"):
+                tl[k] = v
     if receipt and not new:
         tl["native_clipmaster"] = receipt[3]
     if not new and c["timeline"].get("legacy_backup") is not None:

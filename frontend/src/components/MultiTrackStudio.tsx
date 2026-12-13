@@ -62,13 +62,15 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
   const [saved,setSaved]=useState<Doc|null>(info.document)
   const current=useRef<Doc>(d),version=useRef(info.version),savingNow=useRef<Promise<void>|null>(null)
   const committed=useRef<Doc|null>(info.document),transport=useRef<Transport>(null),alive=useRef(true)
+  const [session]=useState(id)
+  const sequence=useRef(0)
   const p=d.plan,len=total(p),l=d.layers.find(x=>x.id===selected),dirty=saved!==d
   const seek=(t:number)=>transport.current?.seek(t)
   const switchTool=(t:string)=>{setTool(t);setPanel(true);setSelected('')}
   const select=(x:Layer|null)=>{setSelected(x?.id||'');if(x)setPanel(true)}
   const change=(next:Doc)=>{
     if(busy)return
-    setMode('');current.current=next;setDoc(next)
+    setMode('');current.current=next;setDoc(next);sequence.current++
     try{localStorage.setItem(key,JSON.stringify({version:version.current,doc:next}))}
     catch{msg('Не удалось записать локальный черновик. Сохраните изменения перед выходом.')}
   }
@@ -100,11 +102,11 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
   }
   const duplicate=()=>{if(l&&!l.locked)insert(l.kind,{...l,id:id(),y:clamp(l.y+.09,.04,.94),z_index:Math.min(1000,l.z_index+1)})}
   const save=async(force=false)=>{
-    if(savingNow.current)await savingNow.current
+    while(savingNow.current)await savingNow.current
     if(!alive.current||(!force&&committed.current===current.current))return
     const snapshot=current.current
     setSaving(true)
-    const op=post(cid+'/save?expected='+version.current,snapshot).then(r=>{
+    const op=post(cid+'/save?expected='+version.current+'&session='+session+'&sequence='+sequence.current,snapshot).then(r=>{
       version.current=r.version;committed.current=snapshot
       if(!alive.current)return
       setSaved(snapshot)
@@ -117,7 +119,7 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
   const report=(e:Error)=>msg(e.message)
   useEffect(()=>{
     alive.current=true
-    const pending=localStorage.getItem(key)
+    const pending=localStorage.getItem(key)||(info.draft?JSON.stringify({doc:info.draft,version:info.version}):null)
     if(pending){
       try{
         const r=JSON.parse(pending)
@@ -130,9 +132,11 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
   },[])
   useEffect(()=>{
     if(!dirty||busy)return
+    const checkpoint=setTimeout(()=>void post(cid+'/draft?expected='+version.current+'&session='+session+'&sequence='+sequence.current,d)
+      .catch(e=>{if(current.current===d&&committed.current!==d)report(e)}),280)
     const timer=setTimeout(()=>void save().catch(report),1200)
-    return ()=>clearTimeout(timer)
-  },[d,busy])
+    return ()=>{clearTimeout(timer);clearTimeout(checkpoint)}
+  },[d,busy,dirty])
   useEffect(()=>{
     function leave(e:Event){
       if((dirty||busy||saving)&&(e.type==='beforeunload'||!confirm('Есть незавершённые изменения или операция. Выйти из редактора?')))e.preventDefault()
@@ -215,6 +219,35 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
   const [cutA,setA]=useState(0),[cutB,setB]=useState(Math.min(1,len/2))
   const [stickers,setStickers]=useState<any[]>(cat.stickers)
   const [tpl,setTpl]=useState(templates)
+  const applyTemplate=(t:any)=>{
+    const alias:Record<string,string>={split:'top_cam',full:'fullscreen',face_track:'fullscreen',blur:'blur_backdrop'}
+    const layout=alias[t.layout]||t.layout
+    const camera=cat.layouts.find((v:any)=>v.id===layout)?.requires_webcam
+    const fields:Record<string,string>={twitch:info.author?.login||cat.profile.twitch_nick,tiktok:cat.profile.tiktok_nick,
+      youtube:cat.profile.youtube_channel,telegram:cat.profile.telegram_channel,clip_title:d.title}
+    const added:Layer[]=[]
+    for(const o of t.overlays||[]){
+      if(o.role==='twitch'&&d.layers.some(x=>x.kind==='banner'&&x.preset?.startsWith('twitch')))continue
+      let missing=false
+      const text=(o.text||'').replace(/\{(twitch|tiktok|youtube|telegram|clip_title)\}/g,(_:string,k:string)=>{
+        if(!fields[k])missing=true
+        return fields[k]||''
+      })
+      if(missing||o.kind==='image'&&!o.image_path||d.layers.some(x=>x.text===text&&text))continue
+      const start=o.timing_mode==='end_only'?Math.max(0,len-o.duration_sec):o.timing_mode==='full'?0:o.start_sec||0
+      if(start>=len)continue
+      added.push({kind:o.kind||'text',id:id(),x:o.x,y:o.y,start,end:o.timing_mode==='full'?len:Math.min(len,start+(o.duration_sec||4)),
+        scale:1,z_index:o.z_index||20,opacity:o.opacity??1,visible:o.visible!==false,locked:false,animation:o.animation||'none',
+        width:o.width,color:o.color,font_size:o.font_size,bg_color:o.bg_color,bg_enabled:o.bg_enabled,image_path:o.image_path,text,
+        style:{font_family:o.font_family,stroke_width:o.stroke_width,bg_opacity:o.bg_opacity,rotation:o.rotation,alt_texts:o.alt_texts}})
+    }
+    const safeLayout=camera&&!p.cam1_crop?'blur_backdrop':layout
+    patch({layers:[...d.layers,...added],safe_zone:t.safe_zone_platform||d.safe_zone,
+      plan:{...p,aspect:d.locked?p.aspect:t.aspect,layout:d.locked?p.layout:safeLayout,framing:still,
+        add_zoom:!d.locked&&safeLayout==='fullscreen'&&!!t.add_zoom,subtitle_preset:t.subtitle_preset,subtitle_scale:t.subtitle_scale??1,
+        transition:t.transition==='fade'?'fade':'none',mix:{...p.mix,normalize_audio:t.normalize_audio!==false,denoise_audio:!!t.denoise_audio}}})
+    msg('Применён шаблон «'+t.name+'». Добавлено слоёв · '+added.length+'. Пустые поля профиля и дубли пропущены.')
+  }
   const [logoBusy,setLogoBusy]=useState(false)
   const upload=async(f:File,logo=false)=>{
     setLogoBusy(true)
@@ -311,7 +344,7 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
           {p.layout.includes('cam')||p.layout==='fixed_split'||p.layout==='freeform'?<>
             {!p.cam1_crop&&<p>Обведите камеру в области исходника. Для экспорта с камерой нужна подтверждённая область.</p>}
             {p.layout!=='circle_cam'&&p.layout!=='freeform'&&range('Верхняя часть',p.split_ratio||.33,.25,p.layout==='dual_cam'?.55:.65,v=>frame({split_ratio:v}))}
-            <FreeformLayoutEditor aspect={p.aspect} layout={p.layout} cam1Crop={p.cam1_crop||fallback}
+            <FreeformLayoutEditor sourceSize={[info.width,info.height]} aspect={p.aspect} layout={p.layout} cam1Crop={p.cam1_crop||fallback}
               cam2Crop={p.cam2_crop||fallback} regions={p.custom_regions}
               onChangeCam1Crop={r=>frame({cam1_crop:r})} onChangeCam2Crop={r=>frame({cam2_crop:r})}
               onChangeRegions={regs=>frame({custom_regions:regs.map(({id,x,y,w,h,fit})=>({id,x,y,w,h,fit:fit||'contain'}))})}/>
@@ -360,8 +393,8 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
               const text=e.target.value,tokens=text.trim().split(/\s+/)
               replaceLine(c,{...c,text,words:tokens.length===c.words.length?c.words.map((w,j)=>({...w,word:tokens[j]})):[]})
             }}/>
-            <div className="row">{num(c.start,v=>replaceLine(c,{...c,start:v,words:c.words.map(w=>({...w,start:Math.max(v,w.start)})).filter(w=>w.start<w.end)}))}
-              {num(c.end,v=>replaceLine(c,{...c,end:v,words:c.words.map(w=>({...w,end:Math.min(v,w.end)})).filter(w=>w.start<w.end)}))}</div>
+            <div className="row">{num(c.start,v=>replaceLine(c,{...c,start:v,words:c.words.some(w=>w.end<=v)?[]:c.words.map(w=>({...w,start:Math.max(v,w.start)}))}))}
+              {num(c.end,v=>replaceLine(c,{...c,end:v,words:c.words.some(w=>w.start>=v)?[]:c.words.map(w=>({...w,end:Math.min(v,w.end)}))}))}</div>
             <div className="row"><button onClick={()=>attempt(()=>replaceLine(c,...splitLine(c,time)))}>Разделить</button>
               {i<d.captions.length-1&&<button onClick={()=>{
                 const next=d.captions[i+1]
@@ -379,6 +412,11 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
           {range('Громкость',p.mix.volume_gain,.1,2,v=>mix({volume_gain:v}))}
           <label><input type="checkbox" checked={p.mix.normalize_audio} onChange={e=>mix({normalize_audio:e.target.checked})}/> Выровнять громкость</label>
           <label><input type="checkbox" checked={p.mix.denoise_audio} onChange={e=>mix({denoise_audio:e.target.checked})}/> Снизить шум</label>
+          <h4>Музыка</h4>
+          {info.music?.length?<><select aria-label="Музыкальная дорожка" value={d.music||''} onChange={e=>{
+            if(!e.target.value||confirm('Подтверждаете право использовать эту музыку?'))patch({music:e.target.value||null})
+          }}><option value="">Без музыки</option>{info.music.map((m:string)=><option key={m}>{m}</option>)}</select>
+          {d.music&&range('Громкость музыки',d.music_volume,.02,.5,v=>patch({music_volume:v}))}</>:<small>Нет разрешённых записей в библиотеке музыки.</small>}
           <h4>Звуковые акценты</h4>
           {p.mix.cues.map((c,i)=><div key={i} className="row">{c.style}{num(c.at,v=>mix({cues:p.mix.cues.map(a=>a===c?{...a,at:v}:a)}))}
             <button onClick={()=>mix({cues:p.mix.cues.filter(a=>a!==c)})}>Убрать</button></div>)}
@@ -391,13 +429,13 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
             try{
               const r=await api.saveTemplate({name,aspect:p.aspect,layout:p.layout,subtitle_preset:p.subtitle_preset,
                 subtitle_scale:p.subtitle_scale,transition:p.transition,add_zoom:p.add_zoom,safe_zone_platform:d.safe_zone,
-                normalize_audio:p.mix.normalize_audio,denoise_audio:p.mix.denoise_audio,overlays:[]} as any)
+                normalize_audio:p.mix.normalize_audio,denoise_audio:p.mix.denoise_audio,
+                overlays:d.layers.filter(o=>o.kind==='text'||o.kind==='image').map(o=>({...o,...o.style,
+                  start_sec:o.start,duration_sec:o.end-o.start,timing_mode:o.start===0&&o.end===len?'full':'custom'}))} as any)
               setTpl([...tpl,r.template])
             }catch(e:any){report(e)}
           }}>Сохранить настройки как шаблон</button>
-          {tpl.map(t=><button key={t.id} onClick={()=>patch({...d,safe_zone:t.safe_zone_platform||d.safe_zone,
-            plan:{...p,aspect:t.aspect,layout:d.locked?p.layout:t.layout,subtitle_preset:t.subtitle_preset,subtitle_scale:t.subtitle_scale??1,
-              transition:t.transition==='fade'?'fade':'none',mix:{...p.mix,normalize_audio:t.normalize_audio!==false,denoise_audio:!!t.denoise_audio}}})}>
+          {tpl.map(t=><button key={t.id} onClick={()=>applyTemplate(t)}>
             {t.name}</button>)}</>}
         {tool==='AI Director'&&<>
           <p>Локальные рекомендации для текущей нарезки</p>

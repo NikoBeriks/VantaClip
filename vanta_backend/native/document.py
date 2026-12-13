@@ -57,6 +57,8 @@ class Surface(Span):
 
 
 class Document(Model):
+    music: str | None = Field(default=None,max_length=256)
+    music_volume: float = Field(default=.12, ge=.02, le=.5)
     schema_version: Literal[2]
     title: str = Field(min_length=1, max_length=256)
     base_kind: Literal["clean","baked"]
@@ -101,13 +103,22 @@ def migrate(clip, kind, length, transcript):
     saved = tl.get("editor_document")
     if saved and saved["base_kind"] == kind:
         return Document.model_validate(saved).model_dump()
-    plan = deepcopy(editing.read_plan(clip))
+    try:
+        plan = deepcopy(editing.read_plan(clip))
+    except ValueError:
+        if "native_plan" in tl and kind!="baked":
+            raise
+        # Older templates contain style names that never belonged to Plan 1.
+        plan = Plan(segments=[dict(start=clip["start_time"],end=clip["end_time"])],
+                    aspect=clip["aspect"], layout="blur_backdrop").model_dump()
     lines = cues(plan["segments"], transcript)
     if plan.get("words"):
         speech = editing.render_args({**plan,"layers":[]}, transcript)["transcript"]
         lines = cues([dict(start=0., end=editing.duration(plan["segments"]))], speech)
     if tl.get("custom_subtitles"):
-        lines = cues(plan["segments"], dict(segments=tl["custom_subtitles"]))
+        custom = dict(segments=tl["custom_subtitles"])
+        lines = (cues([dict(start=0., end=editing.duration(plan["segments"]))],custom) if saved
+                 else cues(plan["segments"],custom) or lines)
     if kind == "baked":
         lines = cues([dict(start=0., end=length)], dict(segments=lines))
         plan = Plan(segments=[dict(start=0.,end=length)], aspect=clip["aspect"], layout="fit_16_9",
@@ -116,7 +127,7 @@ def migrate(clip, kind, length, transcript):
     total = editing.duration(plan["segments"])
     projected = editing.project_to_studio(plan)
     banners = tl.get("banners", projected["banners"]) or []
-    if plan["rotate_banners"] and not banners:
+    if plan.get("rotate_banners") and not banners:
         banners = build_rotating_profile_banners(editing.profile(),layout_id=plan["layout"],
                                                  aspect=plan["aspect"],clip_dur=total)
     layers = []
@@ -134,14 +145,30 @@ def migrate(clip, kind, length, transcript):
             item.update(id=raw.get("id") or f"layer_{len(layers)}", kind=raw.get("kind",kind_name),
                         start=start,end=min(total,start+dur),z_index=raw.get("z_index",20),
                         style={k:v for k,v in raw.items() if k in TEXT_STYLE})
+            if kind_name == "banner":
+                item["preset"] = editing.resolve_banner_preset(raw.get("preset"))["id"]
+                if not item.get("nick") and raw.get("platform")=="twitch":
+                    item["nick"] = (tl.get("author") or {}).get("login","")
             if kind_name == "sticker":
                 item.update(preset=raw["sticker_id"],animation=raw.get("effect","pop"))
             item["scale"] = min(1.5,max(.65,item.get("scale",1.)))
             layers.append(item)
+    if "native_plan" not in tl:
+        if plan["layout"] in ("top_cam","bottom_cam","circle_cam","fixed_split","dual_cam") and not plan["cam1_crop"]:
+            plan["layout"] = "blur_backdrop"
+        if plan["layout"]!="fullscreen":
+            plan["add_zoom"] = False
+        for field in ("normalize_audio","denoise_audio","volume_gain"):
+            if field in tl:
+                plan["mix"][field] = tl[field]
+        if tl.get("sfx_style") in ("whoosh","pop","impact","riser","ding"):
+            plan["mix"]["cues"] = [dict(at=.12,style=tl["sfx_style"])]
     plan.update(words=None,layers=[],rotate_banners=False)
+    if plan["subtitle_preset"] not in editing.SUBTITLE_PRESETS and plan["subtitle_preset"] not in editing.SUBTITLE_PRESET_ALIASES:
+        plan["subtitle_preset"] = "active_word_pill"
     if not lines:
         plan["add_subtitles"] = False
-    return Document(schema_version=2,title=clip["title"],base_kind=kind,plan=plan,layers=layers,
+    return Document(schema_version=2,title=clip["title"] or "Нарезка",base_kind=kind,plan=plan,layers=layers,
                     safe_zone=tl.get("safe_zone_platform") or "tiktok",captions=lines,
                     framing_mode="auto" if any(plan["framing"].values()) else "stable").model_dump()
 
@@ -162,6 +189,8 @@ def compile_document(raw, origin, limit, *, exporting=False):
     native_words = []
     for cue in doc["captions"]:
         require(cue["start"] >= last-.00001 and cue["text"].strip(), "overlap","Проверьте порядок и текст реплик")
+        if cue["words"] and "".join(cue["text"].split())!="".join("".join(w["word"].split()) for w in cue["words"]):
+            raise ValueError("Текст и пословные метки расходятся. Проверьте реплику")
         last = cue["end"]
         edge = cue["start"]
         for w in cue["words"]:
@@ -218,6 +247,11 @@ def compile_document(raw, origin, limit, *, exporting=False):
 def options(doc, origin, limit):
     doc, plan, bins = compile_document(doc, origin, limit, exporting=True)
     opts = editing.render_args({**plan,"words":[]}, {})
+    if doc.get("music"):
+        from .clipmaster import allowed_music_assets
+        path = allowed_music_assets().get(doc["music"])
+        require(path,"missing_music","Выберите доступную музыкальную дорожку")
+        opts.update(music_path=path,music_rights_confirmed=True,music_volume=doc["music_volume"])
     opts.update(**bins, transcript=dict(segments=doc["captions"]), studio=True,
                 caption_style=doc["caption_style"], censor_profanity=doc["censor"],
                 safe_zone_platform=doc["safe_zone"], auto_qc_fix=False, trim_stream_borders=False,
@@ -225,3 +259,60 @@ def options(doc, origin, limit):
     opts["source_segments"] = [dict(start=round(s["start"]-origin,6), end=round(s["end"]-origin,6))
                                for s in plan["segments"]]
     return opts
+
+
+def rebase(clip, raw_plan, name, args, source_duration):
+    """Keep desktop-only tracks when MCP edits a native projection at the expected revision."""
+    doc = deepcopy(clip["timeline"]["editor_document"])
+    old = clip["timeline"]["native_plan"]
+    plan = deepcopy(raw_plan)
+    if name == "apply_director_plan":
+        require(not doc["manual"] and not doc["locked"] and not doc["layers"] and not doc["captions"],
+                "manual_edit_conflict","Для полной замены монтажа создайте отдельную копию")
+    if doc["locked"]:
+        require(all(plan[k]==old[k] for k in ("layout","aspect","cam1_crop","cam2_crop","game_crop","framing",
+                                               "game_zoom","split_ratio","custom_regions")), "locked_composition")
+    native = [l for l in doc["layers"] if l["visible"] and l["kind"] in ("banner","sticker")]
+    if plan["segments"] != old["segments"] and name != "split_clip":
+        # Reuse the native piecewise source mapping for hidden surfaces and text too.
+        mapped = deepcopy(old)
+        mapped.update(layers=doc["layers"],words=doc["captions"])
+        editing.remap(mapped,plan["segments"])
+        seen = set()
+        from uuid import uuid4
+        for item in mapped["layers"] + mapped["words"]:
+            if item["id"] in seen:
+                item["id"] = uuid4().hex
+            seen.add(item["id"])
+        doc["layers"] = mapped["layers"]
+        speech = dict(segments=[dict(start=w["start"],end=w["end"],text=w["text"]) for w in plan["words"] or []])
+        doc["captions"] = cues([dict(start=0.,end=editing.duration(plan["segments"]))],speech)
+        if not speech["segments"]:
+            doc["captions"] = [dict(w,words=[]) for w in mapped["words"]]
+    elif old["layers"] != plan["layers"]:
+        from uuid import uuid4
+        if name=="remove_overlay":
+            deleted = native.pop(args["index"])
+            require(not deleted["locked"],"locked_layer")
+            doc["layers"].remove(deleted)
+        for i,layer in enumerate(plan["layers"]):
+            if i>=len(native):
+                item = dict(id=uuid4().hex)
+                doc["layers"].append(item)
+            else:
+                item = native[i]
+                if layer==old["layers"][i] or name=="remove_overlay":
+                    continue
+                require(not item["locked"],"locked_layer")
+            item.update(layer)
+            if not item.get("nick"):
+                item["nick"] = ""
+                if layer["kind"]=="banner":
+                    platform = editing.BANNER_PRESETS[layer["preset"]]["platform"]
+                    item["nick"] = editing.profile()[editing.HANDLES[platform]]
+    if name=="set_caption_timing" or (plan["segments"]==old["segments"] and old["words"]!=plan["words"]):
+        doc["captions"] = [dict(id=f"line_{i}",words=[],**w) for i,w in enumerate(plan["words"] or [])]
+    doc["plan"] = dict(plan,layers=[],words=None)
+    require(not doc["plan"]["rotate_banners"],"manual_edit_conflict","Сначала сохраните явные баннеры в Studio")
+    doc,plan,bins = compile_document(doc,0.,source_duration)
+    return dict(clip["timeline"],editor_document=doc,native_plan=plan,custom_subtitles=doc["captions"],**bins)

@@ -63,7 +63,8 @@ def capture(clip, source, *, window_origin=None, cancel=None, baked=False):
                 last = first + media.probe_media(source)["duration"]
                 require(baked or first <= a+.001 and last+.05 >= b, "fragment_short")
             else:
-                first, last = round(a,6), round(b,6)
+                # ClipPlan rounds to milliseconds. Keep both sides of that conversion.
+                first, last = min(round(a,6),round(a,3)), max(round(b,6),round(b,3))
             require(0 <= first < last <= first + 600, "fragment_bounds",
                     "Слишком большой диапазон для короткого исходника")
             suffix = "base" if baked else f"{round(first*1e6)}_{round(last*1e6)}"

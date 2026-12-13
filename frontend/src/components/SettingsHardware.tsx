@@ -93,7 +93,8 @@ export function SettingsHardware() {
   return (
     <div className="grid-2">
       <div className="card">
-        <h3>Аппаратная оптимизация (GTX 1660 SUPER / 16 GB RAM)</h3>
+        <h3>Скорость и качество</h3>
+        <details><summary>Сведения о компьютере</summary>
         {hw && (
           <div className="sub-card mono" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div>ОС: {hw.os} ({hw.cpu_cores_physical}P / {hw.cpu_cores_logical}L CPU)</div>
@@ -106,6 +107,7 @@ export function SettingsHardware() {
             <div>CUDA: {hw.gpu.cuda_devices} | NVENC H.264: {String(hw.gpu.nvenc_h264)} | HEVC: {String(hw.gpu.nvenc_hevc)}</div>
           </div>
         )}
+        </details>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 14 }}>
           <label>
             Нагрузка
@@ -114,6 +116,9 @@ export function SettingsHardware() {
               <option value="background">Фоновая обработка</option><option value="eco">Экономия ресурсов</option>
             </select>
           </label>
+          <label><input type="checkbox" checked={settings.auto_twitch_banner !== false} onChange={(e) => setSettings({ ...settings, auto_twitch_banner: e.target.checked })} /> Добавлять Twitch-баннер в новые нарезки</label>
+          <details><summary>Память, распознавание речи и кодирование</summary>
+          <div style={{display:'grid',gap:12,paddingTop:12}}>
           <label>Кэш сегментов, МиБ
             <input type="number" min={128} max={4096} value={settings.stream_cache_mb ?? 768}
               onChange={e=>setSettings({...settings,stream_cache_mb:Number(e.target.value)})}/>
@@ -136,7 +141,7 @@ export function SettingsHardware() {
           </label>
           <label><input type="checkbox" checked={Boolean(settings.use_cuda)} onChange={(e) => setSettings({ ...settings, use_cuda: e.target.checked })} /> CUDA ускорение (последовательная выгрузка VRAM)</label>
           <label><input type="checkbox" checked={Boolean(settings.use_nvenc)} onChange={(e) => setSettings({ ...settings, use_nvenc: e.target.checked })} /> Аппаратный рендер NVENC (H.264)</label>
-          <label><input type="checkbox" checked={settings.auto_twitch_banner !== false} onChange={(e) => setSettings({ ...settings, auto_twitch_banner: e.target.checked })} /> Автоматически добавлять Twitch-баннер в новые нарезки</label>
+          </div></details>
         </div>
       </div>
 

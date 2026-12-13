@@ -16,6 +16,7 @@ export interface FreeformRegion extends NormRect {
 }
 
 interface Props {
+  sourceSize?: [number,number]
   layout: string
   aspect: string
   cam1Crop: NormRect
@@ -33,6 +34,7 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 export function FreeformLayoutEditor({
+  sourceSize,
   layout,
   aspect,
   cam1Crop,
@@ -76,8 +78,8 @@ export function FreeformLayoutEditor({
         const ny = clamp(orig.y + dy, 0, 1 - orig.h)
         onUpdate({ ...orig, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) })
       } else {
-        const nw = clamp(orig.w + dx, 0.12, 1 - orig.x)
-        const nh = clamp(orig.h + dy, 0.12, 1 - orig.y)
+        const nw = clamp(orig.w + dx, sourceSize?.length ? .201 : .12, 1 - orig.x)
+        const nh = clamp(orig.h + dy, sourceSize?.length ? .201 : .12, 1 - orig.y)
         onUpdate({ ...orig, w: Number(nw.toFixed(4)), h: Number(nh.toFixed(4)) })
       }
     }
@@ -175,7 +177,7 @@ export function FreeformLayoutEditor({
       {showCamPicker && (
         <div>
           <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--platinum)', marginBottom: 6 }}>
-            Область вебкамеры на исходном кадре (16:9)
+            Область камеры на исходном кадре
           </div>
           {showDual && (
             <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
@@ -201,13 +203,19 @@ export function FreeformLayoutEditor({
             style={{
               position: 'relative',
               width: 260,
-              height: 146,
+              height: sourceSize?260*sourceSize[1]/sourceSize[0]:146,
               borderRadius: 8,
               background: 'linear-gradient(135deg, #121622, #0A0C12)',
               border: '1px solid rgba(255,255,255,0.16)',
               overflow: 'hidden',
             }}
           >
+            {sourceSize&&<canvas className="source-frame" width={520} height={Math.round(520*sourceSize[1]/sourceSize[0])}
+              style={{width:'100%',height:'100%'}} ref={node=>{
+                if(!node)return
+                const v=node.closest('.studio-mid')?.querySelector<HTMLVideoElement>('.monitor video')
+                if(v&&v.readyState>=2&&v.paused)node.getContext('2d')?.drawImage(v,0,0,node.width,node.height)
+              }}/>}
             {renderDraggableBox('cam1', 'Камера 1', cam1Crop, '#9146FF', srcRef, onChangeCam1Crop, 'src')}
             {showDual &&
               renderDraggableBox('cam2', 'Камера 2', cam2Crop, '#26A5E4', srcRef, onChangeCam2Crop, 'src')}

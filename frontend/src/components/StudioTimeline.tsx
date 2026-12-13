@@ -67,6 +67,7 @@ export function StudioTimeline({cid,doc:d,time,seek,select,active,update,tool,sp
         </button></div>
       })}
       {(p.add_zoom||p.transition==='fade')&&<div className="lane"><button style={span(0,len)} onClick={()=>tool('Эффекты')}>{p.add_zoom?'Зум ':''}{p.transition==='fade'?'Появление и затухание':''}</button></div>}
+      {d.music&&<div className="lane"><button style={span(0,len)} onClick={()=>tool('Звук')}>Музыка · {d.music}</button></div>}
       {!!p.mix.cues.length&&<div className="lane">{p.mix.cues.map((c,i)=><button key={i} style={{left:pct(c.at)}} onClick={()=>tool('Звук')}>{c.style}</button>)}</div>}
     </div></div>
   </section>
