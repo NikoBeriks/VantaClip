@@ -158,6 +158,29 @@ def author_fields(vod, data):
                 thumbnail=image(data.get("thumbnail")))
 
 
+def _with_avatar(vod, data):
+    fields = author_fields(vod, data)
+    if fields["avatar"] or not fields["login"]:
+        return fields
+    try:
+        # Anonymous public VOD data only. Never use a user's token or cookies.
+        from yt_dlp import YoutubeDL
+        from yt_dlp.extractor.twitch import TwitchVodIE
+        with YoutubeDL({"quiet":True}, auto_init=False) as client:
+            client_id = TwitchVodIE(client)._CLIENT_ID
+        response = httpx.post("https://gql.twitch.tv/gql", timeout=3, trust_env=False,
+            headers={"Client-ID": client_id},
+            json={"query":"query($id:ID!){video(id:$id){owner{login profileImageURL(width:150)}}}",
+                  "variables":{"id":vod}})
+        response.raise_for_status()
+        owner = response.json()["data"]["video"]["owner"]
+        if owner["login"].lower() == fields["login"]:
+            fields["avatar"] = author_fields(vod, {"uploader_thumbnail":owner["profileImageURL"]})["avatar"]
+    except (httpx.HTTPError, ImportError, AttributeError, KeyError, TypeError, ValueError):
+        pass  # An unavailable avatar must not block import.
+    return fields
+
+
 def vod_metadata(source, fetch=True):
     match = VOD.fullmatch(source)
     if not match:
@@ -172,7 +195,7 @@ def vod_metadata(source, fetch=True):
     if not _slots.acquire(blocking=False):
         raise StreamError("Дождитесь загрузки данных")
     try:
-        fields = author_fields(vod,_vod_info("https://www.twitch.tv/videos/"+vod,None))
+        fields = _with_avatar(vod,_vod_info("https://www.twitch.tv/videos/"+vod,None))
         with _metadata_lock:
             if len(_metadata)>=32:
                 _metadata.pop(next(iter(_metadata)))
@@ -186,10 +209,11 @@ def discover(source, cancel):
     data = _vod_info(source,cancel)
     match = VOD.fullmatch(source)
     if match:
+        fields = vod_metadata(source, fetch=False) or _with_avatar(match[1],data)
         with _metadata_lock:
             if len(_metadata)>=32:
                 _metadata.pop(next(iter(_metadata)))
-            _metadata[match[1]] = time.monotonic(),author_fields(match[1],data)
+            _metadata[match[1]] = time.monotonic(),fields
     formats = [f for f in data.get("formats",[]) if f.get("protocol","").startswith("m3u8")]
     muxed = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("height")]
     if muxed:

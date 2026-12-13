@@ -7,7 +7,7 @@ type Props={doc:Doc,info:any,src:string,time:number,select:(l:Layer|null)=>void,
   update:(l:Layer)=>void,onTime:(t:number)=>void,error:(msg:string)=>void,style:any}
 
 function paint(canvas:HTMLCanvasElement,v:HTMLVideoElement,g:any,quality:number){
-  if(v.readyState<2||!g)return
+  if(v.readyState<2||!v.videoWidth||!v.videoHeight||!g)return
   const w=g.canvas_w,h=g.canvas_h
   if(canvas.width!==Math.round(w*quality)||canvas.height!==Math.round(h*quality)){
     canvas.width=Math.round(w*quality)
@@ -91,17 +91,33 @@ export const StudioMonitor=forwardRef<Transport,Props>(function StudioMonitor({d
       }
       if(!v.paused)frame=requestAnimationFrame(draw)
     }
-    const events=['play','seeked','loadeddata','pause']
-    events.forEach(name=>v.addEventListener(name,draw))
+    let callback=0
+    const refresh=()=>{
+      draw()
+      if(v.requestVideoFrameCallback){
+        v.cancelVideoFrameCallback(callback)
+        callback=v.requestVideoFrameCallback(()=>{if(v.paused)draw()})
+      }
+    }
+    const observer=new ResizeObserver(()=>{if(v.paused)refresh()})
+    observer.observe(box.current!)
+    const events=['play','seeking','seeked','loadeddata','canplay','pause','resize']
+    events.forEach(name=>v.addEventListener(name,refresh))
     draw()
-    return ()=>{cancelAnimationFrame(frame);events.forEach(name=>v.removeEventListener(name,draw))}
+    return ()=>{
+      observer.disconnect()
+      v.cancelVideoFrameCallback?.(callback)
+      cancelAnimationFrame(frame)
+      events.forEach(name=>v.removeEventListener(name,refresh))
+    }
   },[g,quality,spans,src])
   const line=d.captions.find(c=>time>=c.start&&time<c.end)
   const cs=d.caption_style, css=style?.preview_css||{}
   const sz=({tiktok:[11,17,24,6],shorts:[10,16,22,6],reels:[12,16,23,6],none:[3,3,3,3]} as Record<string,number[]>)[d.safe_zone]
   const width=g.canvas_w,height=g.canvas_h
   return <section className="monitor">
-    <video hidden ref={video} src={src} preload="auto" onLoadedMetadata={()=>seek(clock.current)}
+    <video aria-hidden="true" tabIndex={-1} playsInline
+      style={{position:'absolute',width:2,height:2,opacity:0,pointerEvents:'none'}} ref={video} src={src} preload="auto" onLoadedMetadata={()=>seek(clock.current)}
       onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)}
       onError={()=>error('Нет изображения. Проверьте доступ к клипу и поддержку его кодека.')}/>
     <div className="stage">
@@ -125,10 +141,10 @@ export const StudioMonitor=forwardRef<Transport,Props>(function StudioMonitor({d
             scale:String(l.scale),bg_color:l.bg_color||'',text_color:l.text_color||''}):
             sticker?(info.assets[l.preset!]?mediaUrl(info.assets[l.preset!]):'/api/studio/stickers/preview/'+l.preset):mediaUrl(l.image_path)
           return <div key={l.id} className={'surface '+(active===l.id?'chosen':'')}
-            style={{left:banner?'clamp(var(--half-w,0px),'+l.x*100+'%,100% - var(--half-w,0px))':l.x*100+'%',
-              top:banner?'clamp(var(--half-h,0px),'+l.y*100+'%,100% - var(--half-h,0px))':l.y*100+'%',
+            style={{left:centered?'clamp(var(--half-w,0px),'+l.x*100+'%,100% - var(--half-w,0px))':l.x*100+'%',
+              top:centered?'clamp(var(--half-h,0px),'+l.y*100+'%,100% - var(--half-h,0px))':l.y*100+'%',
               transform:centered?'translate(-50%,-50%)':undefined,
-              zIndex:1100+l.z_index,opacity:l.opacity,width:banner?'auto':100*(sticker?.16*Math.min(width,height)/width:l.width||.45)*l.scale+'%',
+              zIndex:1100+l.z_index,opacity:l.opacity,width:centered?'auto':100*(l.width||.45)*l.scale+'%',
               color:l.color, fontSize:(l.font_size||44)*l.scale*100/width+'cqw',background:l.kind==='text'&&l.bg_enabled?(l.bg_color||'#080a0fbc'):undefined}}
             onPointerDown={e=>{
               e.stopPropagation();select(l)
@@ -146,12 +162,19 @@ export const StudioMonitor=forwardRef<Transport,Props>(function StudioMonitor({d
             }}
             onPointerCancel={()=>{drag.current=null;setGhost(null)}}
             onPointerUp={()=>{if(ghost)update(ghost);drag.current=null;setGhost(null)}}>
-            {l.kind==='text'?l.text:<img key={url} draggable={false} src={url} alt={l.nick||l.preset||'Логотип'}
-              style={{width:banner?undefined:'100%'}} onLoad={e=>{if(banner){
+            {l.kind==='text'?l.text:<img key={centered?[url,l.scale,width,height].join('|'):url} draggable={false} src={url} alt={l.nick||l.preset||'Логотип'}
+              style={{width:centered?undefined:'100%'}} onLoad={e=>{if(centered){
                 const img=e.currentTarget
-                img.style.width=100*img.naturalWidth/width+'cqw'
-                img.parentElement!.style.setProperty('--half-w',(img.naturalWidth/2+12)*100/width+'cqw')
-                img.parentElement!.style.setProperty('--half-h',(img.naturalHeight/2+12)*100/height+'cqh')
+                const size=Math.max(64,Math.round(Math.floor(Math.min(width,height)*.16)*l.scale))
+                const custom=sticker&&!!info.assets[l.preset!]
+                const ratio=img.naturalWidth/img.naturalHeight
+                const w=banner?img.naturalWidth:custom?Math.round(size*Math.min(1,ratio)):ratio>2?Math.round(size*2.15):size
+                const h=banner?img.naturalHeight:custom?Math.round(size/Math.max(1,ratio)):ratio>2?Math.round(size*.68):size
+                const margin=banner?12:16
+                img.style.width=100*w/width+'cqw'
+                img.style.height=100*h/height+'cqh'
+                img.parentElement!.style.setProperty('--half-w',(w/2+margin)*100/width+'cqw')
+                img.parentElement!.style.setProperty('--half-h',(h/2+margin)*100/height+'cqh')
               }}}
               onError={()=>error('Слой не загрузился. Проверьте текст или замените файл.')}/>}
             {active===l.id&&!l.locked&&<i/>}

@@ -358,13 +358,15 @@ function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,tem
           </fieldset></>}
         {tool==='Баннеры'&&<>
           <input placeholder={info.author?.login||'Ник или текст'} value={manualName} onChange={e=>setName(e.target.value)}/>
-          <label>Добавить логотип PNG<input type="file" accept="image/png" disabled={logoBusy} onChange={e=>{if(e.target.files?.[0])void upload(e.target.files[0],true)}}/></label>
+          <label>Добавить логотип PNG<button disabled={logoBusy} onClick={()=>document.getElementById('upload-sticker')?.click()}>Загрузить стикер</button>
+          <input id="upload-sticker" hidden type="file" accept="image/png" disabled={logoBusy} onChange={e=>{if(e.target.files?.[0])void upload(e.target.files[0],true)}}/></label>
           <div className="presets">{cat.banner_presets.map((b:any)=><button key={b.id} onClick={()=>addBanner(b)}>
             <img loading="lazy" src={'/api/studio/banners/preview/'+b.id+'?nick='+encodeURIComponent(manualName||b.platform)} alt={b.platform}/>
             {b.name||b.label||b.platform}</button>)}</div></>}
         {tool==='Текст'&&<button onClick={()=>insert('text',{text:'Ваш текст',x:.12,y:.42,width:.6,font_size:52,bg_enabled:true})}>Добавить текст</button>}
         {tool==='Стикеры'&&<>
-          <input type="file" accept=".png,.jpeg,.jpg,.gif,.webp" disabled={logoBusy} onChange={e=>{if(e.target.files?.[0])void upload(e.target.files[0])}}/>
+          <button disabled={logoBusy} onClick={()=>document.getElementById('upload-sticker')?.click()}>Загрузить стикер</button>
+          <input id="upload-sticker" hidden type="file" accept=".png,.jpeg,.jpg,.gif,.webp" disabled={logoBusy} onChange={e=>{if(e.target.files?.[0])void upload(e.target.files[0]);e.target.value=""}}/>
           <div className="presets">{stickers.map((s:any)=><button key={s.id} onClick={()=>insert('sticker',{preset:s.id,animation:s.default_effect||'pop',start:time>=len-.2?0:time,end:time>=len-.2?len:Math.min(len,time+4)})}>
             <img loading="lazy" src={s.asset_path?mediaUrl(s.asset_path):'/api/studio/stickers/preview/'+s.id} alt=""/>{s.name}</button>)}</div></>}
         {tool==='Субтитры'&&<>

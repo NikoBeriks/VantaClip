@@ -551,3 +551,15 @@ dialog::backdrop { background:#020305c9; }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none !important; transition:none !important; } }
 html[data-motion=less] * { animation:none !important; transition-duration:60ms !important; }
 html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *::after { animation:none !important; transition:none !important; }
+
+@media (min-width:801px) {
+  .sidebar { position:sticky; top:0; height:100dvh; overflow-y:auto; }
+  .sidebar-footer { flex:none; }
+}
+@media (min-width:801px) and (max-height:920px) {
+  .sidebar { gap:3px; padding-block:12px; }
+  .sidebar .nav-btn { padding-block:8px; }
+  .sidebar-footer { padding-top:8px; }
+}
+.project-cover input { color-scheme:dark; cursor:pointer; }
+.project-cover { display:grid; place-items:center; color:var(--muted); }

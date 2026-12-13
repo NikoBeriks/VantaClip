@@ -15,6 +15,7 @@ const category=(c:ClipItem)=>c.timeline?.moment_category||c.timeline?.category||
 const duration=(c:ClipItem):number=>c.timeline?.native_plan?.segments?.reduce((t:number,s:any)=>t+s.end-s.start,0)??c.end_time-c.start_time
 
 export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props) {
+  const [missing,setMissing]=useState<Record<string,boolean>>({})
   const [clips, setClips] = useState<ClipItem[]>([])
   const [activePreview, setActivePreview] = useState<ClipItem | null>(null)
   const [qcMap, setQcMap] = useState<Record<string, any>>({})
@@ -122,10 +123,10 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
             const status=c.timeline?.studio_status
             return (
               <div key={c.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {c.thumbnail_path ? (
+                {c.thumbnail_path && !missing[c.id] ? (
                   <img
                     src={clipUrl(c.id) + '/thumbnail'} loading="lazy"
-                    alt={c.title}
+                    alt={c.title} onError={()=>setMissing(prev=>({...prev,[c.id]:true}))}
                     style={{ width: '100%', height: 150, objectFit: 'cover', borderRadius: 8, cursor: 'pointer' }}
                     onClick={() => c.export_path?show(c):onOpenClipInEditor(c)}
                   />
@@ -134,7 +135,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                     onClick={() => c.export_path?show(c):onOpenClipInEditor(c)}
                     style={{ height: 150, borderRadius: 8, background: 'var(--obsidian-3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted)', cursor: 'pointer' }}
                   >
-                    {c.export_path?'Смотреть MP4':'Открыть монтаж'}
+                    ▶　{c.export_path?'Смотреть MP4':'Открыть монтаж'}
                   </div>
                 )}
                 <div style={{ fontWeight: 700, fontSize: 14 }}>{c.title}</div>

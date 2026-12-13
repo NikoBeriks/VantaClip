@@ -1,5 +1,6 @@
 """Desktop-only Studio transport. File identities are resolved exclusively by the server."""
 from contextlib import contextmanager
+from functools import lru_cache
 import io
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 from typing import Literal
 
 from ..config import DATA_DIR, EXPORTS_DIR, PROJECTS_DIR
-from ..core import fragments
+from ..core import fragments, resources
 from ..core.jobs import _connect
 from ..native import document, editing, media
 from ..native.contract import Fault, Plan, require
@@ -59,8 +60,30 @@ def errors():
         raise HTTPException(422, "Проверьте параметры монтажа · " + ".".join(map(str,issue["loc"]))) from None
     except (ValueError, KeyError, TypeError) as e:
         raise HTTPException(409, "Проверьте документ и его версию. Исходник сохранён. " + str(e)[:120]) from None
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, MemoryError) as exc:
+        if str(exc) == "low_ram" or isinstance(exc, MemoryError):
+            raise HTTPException(503, f"Недостаточно свободной оперативной памяти. Требуется минимум {resources.limits()[3]:g} ГиБ. Закройте другие программы и повторите.") from None
+        if str(exc) == "low_disk" or getattr(exc, "errno", None) == 28:
+            raise HTTPException(507, "Недостаточно места на диске. Освободите место и повторите.") from None
         raise HTTPException(409, "Операция не завершена. Проверьте доступ к файлам и свободное место. Исходник сохранён.") from None
+
+
+def execute(g, fn, *args):
+    mode = g.api.load_settings().get("performance_mode")
+    def work():
+        with resources.profile(mode), errors():
+            return fn(*args)
+    return g.api._EXECUTOR.submit(work).result()
+
+
+@lru_cache(maxsize=128)
+def _duration(path, size, modified, identity):
+    return media.probe_media(path)["duration"]
+
+
+def duration(path):
+    stat = path.stat()
+    return _duration(path, stat.st_size, stat.st_mtime_ns, stat.st_ino)
 
 
 def target(store, cid, expected=None):
@@ -83,7 +106,7 @@ def base(store, c, p, prepare=False):
             video = media.video(p,[src] if p["platform"]=="local" and str(src)==p["source_url"] else [])
             return ("clean", *fragments.capture(c,video))
     if baked.is_file():
-        return "baked",baked,0.,media.probe_media(baked)["duration"]
+        return "baked",baked,0.,duration(baked)
     if prepare and c.get("export_path") and c["timeline"].get("base_kind") != "baked":
         return ("baked", *fragments.capture(c,export_file(store,c["id"]),baked=True))
     raise HTTPException(409, "Видео для монтажа недоступно. Проверьте расположение фрагмента и готового MP4.")
@@ -98,7 +121,7 @@ def open_document(cid: str, request: Request):
         try:
             result = base(store,c,p)
         except HTTPException:
-            result = g.api._EXECUTOR.submit(base,store,c,p,True).result()
+            result = execute(g,base,store,c,p,True)
         kind,path,origin,limit = result
         info = fragments.verify(path,limit-origin)
         tl = c["timeline"]
@@ -193,17 +216,19 @@ def speech(cid: str, expected: int, request: Request):
     def recognize():
         store = g.service.store
         c,p = target(store,cid,expected)
-        _,path,origin,_ = base(store,c,p)
+        kind,path,origin,limit = base(store,c,p)
+        doc = document.migrate(c,kind,limit-origin,{})
+        resources.guard()
         settings = g.api.load_settings()
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             wav = extract_audio_wav(path,Path(tmp)/"speech.wav")
             tr = transcribe_audio_chunked(wav,Path(tmp),preferred_model="medium",
                 language=settings.get("whisper_language","ru"),use_cuda=settings.get("use_cuda",True),
                 allow_cpu=settings.get("whisper_cpu_fallback",True))
-        spans = [dict(start=s["start"]-origin,end=s["end"]-origin) for s in editing.read_plan(c)["segments"]]
+        spans = [dict(start=s["start"]-origin,end=s["end"]-origin) for s in doc["plan"]["segments"]]
         return document.cues(spans,tr)
     with errors():
-        return g.api._EXECUTOR.submit(recognize).result()
+        return execute(g,recognize)
 
 
 @router.post("/{cid}/camera")
@@ -215,7 +240,7 @@ def camera(cid: str, request: Request):
         c,p = target(store,cid)
         kind,path,origin,limit = base(store,c,p)
         a,b = fragments.bounds(c) if kind=="clean" else (0.,limit)
-        return g.api._EXECUTOR.submit(detect_face_track,path,a-origin,b-origin).result()
+        return execute(g,detect_face_track,path,a-origin,b-origin)
 
 
 @router.post("/{cid}/strip")
@@ -256,7 +281,7 @@ def strip(cid: str, request: Request):
             return dict(duration=length,frames=base64.b64encode(buf.getvalue()).decode(),
                         peaks=[round(v/peak,3) for v in peaks])
     with errors():
-        return g.api._EXECUTOR.submit(sample).result()
+        return execute(g,sample)
 
 
 @router.get("/{cid}/proof/{rid}")
@@ -318,4 +343,4 @@ def render(api, cid, expected, preview=False, check=False):
 def run(cid: str, expected: int, request: Request, preview: bool=False, check: bool=False):
     g = request.app.state.gateway
     with errors():
-        return g.api._EXECUTOR.submit(render,g.api,cid,expected,preview,check).result()
+        return execute(g,render,g.api,cid,expected,preview,check)

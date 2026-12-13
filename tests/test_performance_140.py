@@ -109,7 +109,19 @@ def test_archive_keeps_subtitles_and_requires_integrity(lab,monkeypatch):
         library.apply(lab.store,[lab.pid],"finish",preview["token"])
     assert lab.source.exists() and trimmed.exists()
     monkeypatch.setattr(library.subprocess,"run",lambda *a,**k:SimpleNamespace(returncode=0,stderr=b""))
+    # This fixture has ten arbitrary bytes for source.mp4. Isolate the archive
+    # transaction from encoding, and verify a failed capture preserves the source.
+    from vanta_backend.core import fragments
+    def fail_capture(*args):
+        raise RuntimeError("fragment_failed")
+    monkeypatch.setattr(fragments,"capture",fail_capture)
+    with pytest.raises(RuntimeError, match="fragment_failed"):
+        library.apply(lab.store,[lab.pid],"finish",preview["token"])
+    assert lab.source.exists() and trimmed.exists()
+    calls = []
+    monkeypatch.setattr(fragments,"capture",lambda clip,src: calls.append(clip["id"]))
     library.apply(lab.store,[lab.pid],"finish",preview["token"])
+    assert calls
     assert lab.export.exists() and ass.exists() and not trimmed.exists() and not lab.source.exists()
     assert plan(lab,"clean")["projects"][0]["archived"]
 

@@ -434,7 +434,7 @@ def _pack_words_into_blocks(
             gap = float(w_item["start"]) - float(prev_word["end"])
             prev_ends_sent = prev_word["display"].endswith((".", "!", "?"))
             total_in_block = sum(len(ln) for ln in cur_lines) + len(cur_line)
-            if gap > 0.65 or prev_ends_sent or total_in_block >= max_words_per_block:
+            if w_item.get("cue") != prev_word.get("cue") or gap > 0.65 or prev_ends_sent or total_in_block >= max_words_per_block:
                 flush_block()
 
         trial_text = " ".join([x["display"] for x in cur_line] + [clean])
@@ -521,16 +521,16 @@ def measure_subtitle_bounds(
 
     source_segs = custom_segments if custom_segments is not None else (transcript.get("segments") or [])
     words: list[dict[str, Any]] = []
-    for seg in source_segs:
+    for cue, seg in enumerate(source_segs):
         for w in (seg.get("words") or []):
             ws, we = float(w["start"]), float(w["end"])
             if we >= clip_start and ws <= clip_end:
-                words.append({"word": str(w["word"]).strip(), "start": ws, "end": we})
+                words.append({"cue": cue, "cue_end": float(seg["end"]), "word": str(w["word"]).strip(), "start": ws, "end": we})
         if not seg.get("words"):
             ss, se = float(seg["start"]), float(seg["end"])
             if se >= clip_start and ss <= clip_end:
                 for tok in str(seg.get("text", "")).strip().split():
-                    words.append({"word": tok, "start": ss, "end": se})
+                    words.append({"cue": cue, "cue_end": float(seg["end"]), "word": tok, "start": ss, "end": se})
 
     # Adaptive font shrink for ultra-long Russian words
     if words:
@@ -696,13 +696,13 @@ def generate_word_highlight_ass(
 
     source_segs = custom_segments if custom_segments is not None else (transcript.get("segments") or [])
     words: list[dict[str, Any]] = []
-    for seg in source_segs:
+    for cue, seg in enumerate(source_segs):
         seg_words = seg.get("words") or []
         if seg_words and custom_segments is None:
             for w in seg_words:
                 ws, we = float(w["start"]), float(w["end"])
                 if we > clip_start + 0.01 and ws < clip_end - 0.01:
-                    words.append({"word": str(w["word"]).strip(), "start": max(clip_start, ws), "end": min(clip_end, we)})
+                    words.append({"cue": cue, "cue_end": float(seg["end"]), "word": str(w["word"]).strip(), "start": max(clip_start, ws), "end": min(clip_end, we)})
         else:
             ss, se = float(seg["start"]), float(seg["end"])
             if se > clip_start + 0.01 and ss < clip_end - 0.01:
@@ -713,7 +713,7 @@ def generate_word_highlight_ass(
                         ws_i = max(clip_start, ss + i * dt)
                         we_i = min(clip_end, ss + (i + 1) * dt)
                         if we_i > ws_i:
-                            words.append({"word": tok, "start": ws_i, "end": we_i})
+                            words.append({"cue": cue, "cue_end": float(seg["end"]), "word": tok, "start": ws_i, "end": we_i})
 
     words.sort(key=lambda item: (float(item["start"]), float(item["end"])))
 
@@ -798,6 +798,7 @@ def generate_word_highlight_ass(
             else:
                 t1_rel = min(clip_dur, raw_end + 0.04)
 
+            t1_rel = min(t1_rel, aw["cue_end"] - clip_start)
             if keep_ranges:
                 m0 = remap_time(t0_rel, ranges)
                 m1 = remap_time(t1_rel, ranges)

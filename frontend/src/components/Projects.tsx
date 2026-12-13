@@ -10,6 +10,7 @@ const size = (n:number) => n >= 2**30 ? (n/2**30).toFixed(2)+' ГиБ' : n >= 2*
 const duration = (n:number) => [Math.floor(n/3600), Math.floor(n/60)%60, Math.floor(n)%60].map(v=>String(v).padStart(2,'0')).join(':')
 
 export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:string)=>void;watch:(id:string)=>void;queue:()=>void}) {
+  const [missing,setMissing]=useState<Record<string,boolean>>({})
   const [rows,setRows] = useState<Project[]>([])
   const [total,setTotal] = useState(0)
   const [error,setError] = useState('')
@@ -85,7 +86,8 @@ export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:st
       const locked = ['busy','blocked'].includes(p.state)
       return <article className="project-card" key={p.id}>
         <div className="project-cover">
-          {p.thumb && <img loading="lazy" src={clipUrl(p.thumb)+'/thumbnail'} alt=""/>}
+          {p.thumb && !missing[p.thumb] ? <img loading="lazy" src={clipUrl(p.thumb)+'/thumbnail'} alt=""
+            onError={()=>setMissing(prev=>({...prev,[p.thumb!]:true}))}/> : <b aria-label="Без миниатюры">▶</b>}
           <input type="checkbox" aria-label={'Выбрать '+p.title} checked={selection.includes(p.id)} disabled={locked}
             onChange={e=>setSelection(e.target.checked?[...selection,p.id]:selection.filter(id=>id!==p.id))}/>
           <span>{duration(p.duration)}</span>

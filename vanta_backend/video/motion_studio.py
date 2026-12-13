@@ -75,7 +75,7 @@ STICKER_CATALOG: list[dict[str, Any]] = [
     {"id": "reaction_haha", "category": "reactions", "name": "HAHA! (Manual)", "kind": "action_pill", "icon": "none", "text": "HAHA", "color": "#111318", "accent": "#FFE600", "text_color": "#FFE600", "default_effect": "bounce"},
     {"id": "reaction_omg", "category": "reactions", "name": "OMG! (Manual)", "kind": "action_pill", "icon": "none", "text": "OMG", "color": "#111318", "accent": "#FF4D4D", "text_color": "#FFFFFF", "default_effect": "pop"},
     {"id": "gaming_creeper", "category": "gaming", "name": "BOOM! (Manual)", "kind": "action_pill", "icon": "none", "text": "BOOM", "color": "#111318", "accent": "#38D948", "text_color": "#38D948", "default_effect": "pop"},
-    {"id": "emoji_fire", "category": "emoji", "name": "Streak Ring", "kind": "action_pill", "icon": "star", "text": "HIGHLIGHT", "color": "#141010", "accent": "#FF6B2B", "text_color": "#FFFFFF", "default_effect": "fade"},
+    {"id": "emoji_fire", "category": "emoji", "name": "Огонь", "kind": "flame", "color": "#141010", "accent": "#FF6B2B", "text_color": "#FFFFFF", "default_effect": "fade"},
     {"id": "meme_wasted", "category": "meme", "name": "WASTED Clean", "kind": "action_pill", "icon": "none", "text": "WASTED", "color": "#110A0C", "accent": "#FF3B30", "text_color": "#FF3B30", "default_effect": "fade"},
 ]
 
@@ -138,6 +138,18 @@ def _render_sticker_frame(spec: dict[str, Any], size: int = 220, phase: float = 
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     cx, cy = w // 2, h // 2
+
+    if kind == "flame":
+        # Same vector silhouette for the preview and the encoded PNG.
+        def flame(points, fill):
+            d.polygon([(round(x*w), round(y*h)) for x, y in points], fill)
+        flame([(.38,.02),(.61,.19),(.72,.38),(.76,.27),(.87,.48),(.9,.65),
+               (.84,.82),(.7,.94),(.5,.99),(.3,.94),(.16,.82),(.1,.65),
+               (.13,.48),(.25,.32),(.26,.51),(.38,.37),(.44,.19)], "#FF5522")
+        flame([(.53,.32),(.67,.54),(.67,.65),(.75,.56),(.78,.74),
+               (.7,.88),(.5,.98),(.3,.88),(.23,.72),(.32,.54),(.39,.66)], "#FFB522")
+        flame([(.51,.61),(.63,.8),(.59,.91),(.5,.96),(.4,.91),(.37,.8)], "#FFF5BA")
+        return img
 
     if kind in ("platform_3d_spin", "platform_clean"):
         # Clean circular/squircle brand coin with smooth 3D Y-axis rotation (zero cheesy neon blobs!)
@@ -262,10 +274,14 @@ def render_sticker_asset(sticker: dict[str, Any], out_base: Path, size: int = 20
     if custom_path and Path(custom_path).exists():
         ext = Path(custom_path).suffix.lower()
         if ext in (".gif", ".apng", ".webp", ".webm"):
+            if ext != ".webm":
+                with Image.open(custom_path) as source:
+                    ratio = target_sz / max(source.size)
+                    return Path(custom_path), max(1,round(source.width*ratio)), max(1,round(source.height*ratio)), True
             return Path(custom_path), target_sz, target_sz, True
         img = Image.open(custom_path).convert("RGBA")
         ratio = target_sz / max(1, max(img.width, img.height))
-        img = img.resize((max(32, int(img.width * ratio)), max(32, int(img.height * ratio))), Image.Resampling.LANCZOS)
+        img = img.resize((max(1, round(img.width * ratio)), max(1, round(img.height * ratio))), Image.Resampling.LANCZOS)
         out_png = out_base.with_suffix(".png")
         out_png.parent.mkdir(parents=True, exist_ok=True)
         img.save(out_png, "PNG")
@@ -355,8 +371,10 @@ def build_stickers_ffmpeg_plan(
 
         prep = f"stkp{i}"
         prep_filters = ["format=rgba"]
-        if is_anim and ext not in (".apng",):
-            prep_filters.append(f"scale={pw}:-2:flags=lanczos")
+        if st.get("asset_path"):
+            if is_anim:
+                prep_filters.append(f"scale={pw}:{ph if ext != '.webm' else -2}:flags=lanczos")
+            prep_filters.append(f"colorchannelmixer=aa={float(st.get('opacity',1)):.4f}")
 
         # Smooth entrance (0.38s) and faster exit (0.26s = ~70% of enter per Motion Design Craft!)
         enter_d = min(0.38, max(0.15, (t_end - delay) * 0.22))

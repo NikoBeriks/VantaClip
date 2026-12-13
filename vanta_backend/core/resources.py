@@ -21,6 +21,16 @@ def limits():
     return MODES.get(getattr(_local, "mode", ""), MODES["balanced"])
 
 
+@contextmanager
+def profile(mode):
+    previous = getattr(_local, "mode", "balanced")
+    _local.mode = mode if mode in MODES else "balanced"
+    try:
+        yield
+    finally:
+        _local.mode = previous
+
+
 def guard(cancel=None, wait=None, min_ram_gb=None):
     threshold = limits()[3] if min_ram_gb is None else float(min_ram_gb)
     for attempt in range(31):
