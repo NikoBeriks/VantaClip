@@ -122,6 +122,7 @@ def submit(request: Request, operation: Literal["render_preview", "render_clip",
 
 
 class AutoStreamRequest(Model):
+    author_login: Annotated[str, Field(pattern="^[a-zA-Z0-9_]{1,25}$")] | None = None
     mode: Literal["smart", "full"] = "smart"
     project_id: ProjectId | None = None
     source_url: Annotated[str, Field(max_length=512)] | None = None
@@ -137,6 +138,15 @@ class AutoStreamRequest(Model):
     enable_dynamic_framing: bool = False
     auto_render: bool = True
     max_qc_iterations: Annotated[int, Field(ge=0, le=2)] = 2
+
+
+@router.get("/vod")
+def vod_info(source: str):
+    from ..ingest.stream import vod_metadata, StreamError
+    try:
+        return vod_metadata(source)
+    except (StreamError, OSError, ValueError):
+        raise HTTPException(422,"Не удалось получить данные Twitch. Можно указать ник вручную.") from None
 
 
 @router.post("/auto")
@@ -158,8 +168,12 @@ def auto_stream(request: Request, body: AutoStreamRequest):
         proj = store.create_project(title="ClipMaster: " + src_label[:48], source_url=src_label)
         pid = proj["id"]
     try:
+        from ..ingest.stream import vod_metadata, VOD
+        author = vod_metadata(src_label,fetch=False)
+        if body.author_login and VOD.fullmatch(src_label):
+            author.update(login=body.author_login,channel="https://www.twitch.tv/"+body.author_login)
         job = store.create_job("clipmaster_auto", src_label, project_id=pid,
-                               checkpoint={"request": body.model_dump()})
+                               checkpoint={"request": body.model_dump(),"author":author})
     except ValueError as exc:
         if str(exc) != "project_busy":
             raise
@@ -205,6 +219,7 @@ def schedule_auto(svc, job_id):
             check_cancelled(cancel_ev)
             store.update_job(job_id,status="running",stage="starting",progress=.01,message="Запуск ClipMaster")
             args = body.model_dump()
+            args.pop("author_login",None)
             args["project_id"] = pid
             result = run_clipmaster_stream_pipeline(svc, **args, checkpoint=cp,persist=persist,
                                                     progress_cb=progress,cancel_event=cancel_ev)

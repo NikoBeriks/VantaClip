@@ -16,6 +16,15 @@
   --radius: 12px;
   --radius-sm: 8px;
 }
+.ingest .modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-block:16px}
+.ingest .modes button{text-align:left;padding:14px 18px;font-size:16px;white-space:normal}
+.ingest .modes button[aria-pressed=true]{background:#293241;border-color:#96a6c1;color:white}
+.ingest .modes small{display:block;color:#bec8d8;margin-top:6px;line-height:1.45;font-size:13px;font-weight:400}
+.ingest .vod-card{margin-block:14px;padding:12px;background:var(--obsidian-2);border-radius:10px;overflow-wrap:anywhere}
+.vod-card>div{flex:1}
+.vod-card img{height:74px;max-width:145px;border-radius:6px;object-fit:cover}
+.vod-card img.avatar{height:46px;width:46px;border-radius:50%}
+.vod-card a{color:var(--platinum-2)}
 
 * {
   box-sizing: border-box;

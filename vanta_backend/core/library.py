@@ -64,7 +64,7 @@ def category(project, path, source_dir):
     if re.fullmatch(r"(?:transcript_chunks/|stream14/(?:chunk_[a-f0-9]{16}/)?(?:transcript_chunks/)?)?"
                     r"(?:transcript|chunk_\d+|chat|heatmap|audio_events|visual_events|chapters|analysis|analysis_stages|discovery14|moments|timeline_events|ranking|state|stream|candidates|result)\.json", rel):
         return "analysis"
-    if rel == "chat.json.done":
+    if rel in ("chat.json.done","author.json"):
         return "analysis"
     return "unknown"
 

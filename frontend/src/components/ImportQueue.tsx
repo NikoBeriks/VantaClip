@@ -8,27 +8,53 @@ interface Props {
 }
 
 const stages:Record<string,string> = {
-  init:'В очереди', starting:'Запуск', connecting:'Подключение к Twitch', waiting:'Ожидание ресурсов',
-  ingesting:'Получение видео', downloading:'Загрузка', segments:'Получение сегментов', audio:'Подготовка аудио',
-  transcribing:'Распознавание речи', discovering:'Поиск кандидатов', analyzing:'Анализ', ranking:'Анализ ClipMaster',
-  editing:'Монтаж', rendering:'Рендеринг', qc:'Проверка качества', done:'Готово'
+  init:'В очереди', starting:'Запуск', connecting:'Получение информации о трансляции', waiting:'Ожидание ресурсов',
+  ingesting:'Загрузка видео', downloading:'Загрузка видео', segments:'Загрузка видео', audio:'Подготовка звука',
+  transcribing:'Распознавание речи', discovering:'Поиск интересных моментов', analyzing:'Смысловой анализ', ranking:'Смысловой анализ',
+  editing:'Подготовка монтажа', rendering:'Создание нарезок', qc:'Проверка качества', done:'Готово'
 }
 const status:Record<string,string> = {
   queued:'В очереди', running:'Обработка', interrupted:'Прервано', paused:'На паузе',
   failed:'Ошибка', cancelled:'Отменено', completed:'Завершено',
 }
 const seconds = (n:number) => Math.floor(n/60)+' мин '+Math.floor(n%60)+' с'
+const defaults={smart:true,aspect:'9:16' as '9:16'|'16:9'|'1:1',max:3,game:'auto',
+  options:{auto_render:true,enable_captions:true,enable_sfx:true,enable_dynamic_framing:false,enable_brand:true}}
+function preferences(){
+  try{return {...defaults,...JSON.parse(localStorage.getItem('vanta.create')||'{}')} as typeof defaults}
+  catch{return defaults}
+}
 
 export function ImportQueue({onSelectProject,watch}:Props) {
   const [source,setSource] = useState('')
   const [batch,setBatch] = useState('')
-  const [smart,setSmart] = useState(true)
+  const [prefs]=useState(preferences)
+  const [smart,setSmart] = useState(prefs.smart)
   const [classic,setClassic] = useState(false)
-  const [game,setGame] = useState('auto')
-  const [aspect,setAspect] = useState<'9:16'|'16:9'|'1:1'>('9:16')
-  const [max,setMax] = useState(3)
-  const [options,setOptions] = useState({auto_render:true,enable_captions:true,enable_sfx:true,
-    enable_dynamic_framing:true,enable_brand:true,consent_cloud_text:false,consent_cloud_media:false})
+  const [game,setGame] = useState(prefs.game)
+  const [aspect,setAspect] = useState(prefs.aspect)
+  const [max,setMax] = useState(prefs.max)
+  const [options,setOptions] = useState({...defaults.options,...prefs.options,consent_cloud_text:false,consent_cloud_media:false})
+  const [meta,setMeta]=useState<any>()
+  const [nick,setNick]=useState('')
+  const vod=/^https:\/\/(?:www\.)?twitch\.tv\/videos\/(\d{1,20})(?:[?#].*)?$/.exec(source.trim())?.[1]
+  useEffect(()=>{
+    const {consent_cloud_text,consent_cloud_media,...saved}=options
+    try{localStorage.setItem('vanta.create',JSON.stringify({smart,aspect,max,game,options:saved}))}catch{}
+  },[smart,aspect,max,game,options])
+  useEffect(()=>{
+    setMeta(undefined);setNick('')
+    if(!vod)return
+    const ctrl=new AbortController()
+    const timer=setTimeout(async()=>{
+      try{
+        const res=await fetch('/api/native/clipmaster/vod?source='+encodeURIComponent('https://www.twitch.tv/videos/'+vod),{signal:ctrl.signal})
+        const data=await res.json()
+        if(!ctrl.signal.aborted)setMeta(res.ok&&data.vod===vod?data:{vod})
+      }catch{if(!ctrl.signal.aborted)setMeta({vod})}
+    },400)
+    return ()=>{clearTimeout(timer);ctrl.abort()}
+  },[vod])
   const [jobs,setJobs] = useState<JobItem[]>([])
   const [more,setMore] = useState(false)
   const [error,setError] = useState('')
@@ -58,6 +84,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
       } else {
         for(const src of inputs){
           await api.clipmasterAuto({source_url:src,mode:smart?'smart':'full',aspect,max_clips:max,...options,
+            author_login:vod&&src===source.trim()?(nick.trim()||undefined):undefined,
             consent_cloud_media:options.consent_cloud_media && options.consent_cloud_text})
           remaining.shift()
         }
@@ -82,6 +109,20 @@ export function ImportQueue({onSelectProject,watch}:Props) {
         <button type="button" className="secondary" onClick={()=>api.pickSource()
           .then(r=>{if(r.path)setSource(r.path)}).catch(e=>setError(e.message))}>Выбрать файл</button>
       </div>
+      {vod&&<div className="row vod-card">
+        {meta?.avatar&&<img className="avatar" key={meta.avatar} src={meta.avatar} alt="" referrerPolicy="no-referrer" onError={e=>e.currentTarget.hidden=true}/>}
+        <div><strong>{meta?.display_name||meta?.login||(!meta?'Получаем сведения…':'Запись Twitch')}</strong>
+          {meta?.channel&&<a href={meta.channel} target="_blank" rel="noreferrer"> @{meta.login}</a>}
+          <div>{meta?.title}</div>
+          <small>{meta?.duration?seconds(meta.duration):''} {meta?.date?.replace(/^(\d{4})(\d\d)(\d\d)$/,'$3.$2.$1')}</small>
+          {!meta?.login&&<label> Ник для оформления <input placeholder="Необязательно" value={nick} pattern="[a-zA-Z0-9_]{1,25}"
+            maxLength={25} onChange={e=>setNick(e.target.value.replace(/^@/,''))}/></label>}</div>
+        {meta?.thumbnail&&<img key={meta.thumbnail} src={meta.thumbnail} alt="" referrerPolicy="no-referrer" onError={e=>e.currentTarget.hidden=true}/>}
+      </div>}
+      {!classic&&<div className="modes">
+        <button type="button" aria-pressed={smart} onClick={()=>setSmart(true)}>Smart Streaming<small>Анализ записи Twitch по частям. Экономит место на диске.</small></button>
+        <button type="button" aria-pressed={!smart} onClick={()=>setSmart(false)}>Full Download<small>Сначала скачиваем всю трансляцию, затем анализируем.</small></button>
+      </div>}
       <div className="row workflow">
         {!classic && <>
           <div className="format-options" aria-label="Формат">
@@ -89,16 +130,13 @@ export function ImportQueue({onSelectProject,watch}:Props) {
               <i style={{aspectRatio:f.replace(':','/'),height:f==='16:9'?12:20}}/>{f}
             </button>)}
           </div>
-          <select aria-label="Режим обработки Twitch" value={smart?'smart':'full'} onChange={e=>setSmart(e.target.value==='smart')}>
-            <option value="smart">Smart Streaming</option><option value="full">Full Download</option>
-          </select>
         </>}
         <button className="primary create" disabled={!inputs.length || busy}>
           {busy?'Добавляем…':options.auto_render?'Создать нарезки':'Найти моменты'}{inputs.length>1?' ('+inputs.length+')':''}
         </button>
       </div>
-      <p>{!classic && smart?'Для Twitch VOD скачиваем сегменты по частям. В исходном качестве получаем выбранные отрывки.':
-        'Полная запись сохранится для повторного монтажа.'} Локальные файлы остаются на месте.</p>
+      <button type="button" onClick={()=>{setClassic(false);setSmart(true);setGame('auto');setMax(3);setAspect('9:16')
+        setOptions({...defaults.options,consent_cloud_media:false,consent_cloud_text:false})}}>Вернуть рекомендуемые настройки</button>
       <details>
         <summary>Расширенные настройки и пакетный импорт</summary>
         <div className="row">
@@ -123,29 +161,35 @@ export function ImportQueue({onSelectProject,watch}:Props) {
     {ordered.slice(0,more?ordered.length:Math.max(5,jobs.filter(active).length)).map(j=>{
       const metrics = j.metrics, now = metrics?.current
       const result = j.checkpoint?.clipmaster_result
+      const stale=j.status==='running'&&Date.now()/1000-j.updated_at>150
       return <article className="job" key={j.id}>
-        <div className="row"><strong title={j.source}>{j.source}</strong>
-          <span>{status[j.status]||j.status} · {stages[j.stage]||j.stage}</span>
+        <div className="row"><strong title={j.source}>{j.project_title||j.source}</strong>
+          {j.author&&!j.project_title?.includes(j.author)&&<span>@{j.author}</span>}
+          <span>{stale?'Давно нет обновлений. Проверьте подробности':(status[j.status]||j.status)+(j.status==='running'?' · '+(stages[j.stage]||'Анализ'):'')}</span>
           <b>{Math.round(j.progress*100)}%</b>
         </div>
         <progress value={j.progress} max={1}/>
         <div className="row">
-          <span>{j.message} {j.checkpoint?.notice}</span>
+          {metrics&&<span>Прошло {seconds(metrics.elapsed)}</span>}
+          {j.candidates!=null&&<span>Найдено моментов · {j.candidates}</span>}
+          {j.processing_mode==='smart'&&j.status==='running'&&<small>Загрузка и анализ повторяются для каждой части записи.</small>}
           {j.error && <span role="alert">{j.error}</span>}
           {result?.status==='no_candidates' && <span>Подходящих моментов не найдено</span>}
           {result?.clips.some(c=>c.status==='needs_review') && <span>Есть клипы для ручной проверки</span>}
         </div>
-        {metrics && <small>{seconds(metrics.elapsed)} · {metrics.mode}
+        <details><summary>Подробная информация</summary>
+        <p>{j.message} {j.checkpoint?.notice}</p>
+        {metrics && <small>Профиль · {metrics.mode}
           {now && ' · CPU '+now.cpu_pct+'% · RAM '+now.rss_mb+' МиБ'}
           {now?.gpu_pct!=null && ' · GPU '+now.gpu_pct+'% · VRAM '+now.vram_mb+' МиБ'}
           {now?.network_mbps!=null && ' · Сеть ПК '+now.network_mbps+' Мбит/с'}
-        </small>}
+        </small>}</details>
         <div className="row actions">
           {j.kind==='clipmaster_auto' && ['running','queued'].includes(j.status) &&
             <button onClick={()=>control(api.pauseJob,j.id)}>Пауза</button>}
           {['paused','interrupted','failed'].includes(j.status) &&
             <button onClick={()=>control(api.resumeJob,j.id)}>Возобновить</button>}
-          {j.status==='failed' && j.kind==='clipmaster_auto' && /twitch\.tv\/videos\//i.test(j.source) && (j.metrics?.mode !== 'full') &&
+          {j.status==='failed' && j.kind==='clipmaster_auto' && /twitch\.tv\/videos\//i.test(j.source) && (j.processing_mode !== 'full') &&
             <button className="primary" onClick={()=>{
               setError('')
               api.clipmasterAuto({

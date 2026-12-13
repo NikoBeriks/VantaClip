@@ -114,7 +114,7 @@ def descriptor(rows):
     return [(str(s.start),str(s.end),s.epoch) for s in rows]
 
 
-def discover(source, cancel):
+def _vod_info(source, cancel):
     # No browser cookies or yt-dlp configuration. Keep signed manifests off argv/logs.
     proc = subprocess.Popen(["yt-dlp","--ignore-config","--no-playlist","--skip-download",
                              "--socket-timeout","12","--retries","1","-J","--",source],
@@ -134,7 +134,62 @@ def discover(source, cancel):
             kill_process_tree(proc)
     if proc.returncode:
         raise ConnectionError("Twitch VOD недоступен. Проверьте сеть и права доступа.")
-    data = json.loads(raw)
+    return json.loads(raw)
+
+
+_metadata_lock = threading.Lock()
+_metadata = {}
+_slots = threading.BoundedSemaphore(2)
+
+
+def author_fields(vod, data):
+    def image(value):
+        parsed = urlsplit(str(value or ""))
+        if parsed.scheme=="https" and (parsed.hostname or "").endswith((".ttvnw.net",".jtvnw.net",".twitchcdn.net")):
+            return value
+        return ""
+    name = str(data.get("uploader") or data.get("channel") or "")[:100]
+    profile = re.fullmatch(r"https://(?:www\.)?twitch\.tv/([a-zA-Z0-9_]{1,25})/?", data.get("uploader_url") or "")
+    login = next((str(x).lower() for x in (profile and profile[1],data.get("uploader_id"),name)
+                  if x and not str(x).isdigit() and re.fullmatch(r"[a-zA-Z0-9_]{1,25}",str(x))),"")
+    return dict(vod=vod,login=login,display_name=name,channel="https://www.twitch.tv/"+login if login else "",
+                title=str(data.get("title") or "")[:256],duration=data.get("duration"),
+                date=data.get("upload_date"),avatar=image(data.get("uploader_thumbnail") or data.get("channel_thumbnail")),
+                thumbnail=image(data.get("thumbnail")))
+
+
+def vod_metadata(source, fetch=True):
+    match = VOD.fullmatch(source)
+    if not match:
+        return {}
+    vod = match[1]
+    with _metadata_lock:
+        cached = _metadata.get(vod)
+        if cached and time.monotonic()-cached[0]<900:
+            return dict(cached[1])
+    if not fetch:
+        return {}
+    if not _slots.acquire(blocking=False):
+        raise StreamError("Дождитесь загрузки данных")
+    try:
+        fields = author_fields(vod,_vod_info("https://www.twitch.tv/videos/"+vod,None))
+        with _metadata_lock:
+            if len(_metadata)>=32:
+                _metadata.pop(next(iter(_metadata)))
+            _metadata[vod] = time.monotonic(),fields
+        return fields
+    finally:
+        _slots.release()
+
+
+def discover(source, cancel):
+    data = _vod_info(source,cancel)
+    match = VOD.fullmatch(source)
+    if match:
+        with _metadata_lock:
+            if len(_metadata)>=32:
+                _metadata.pop(next(iter(_metadata)))
+            _metadata[match[1]] = time.monotonic(),author_fields(match[1],data)
     formats = [f for f in data.get("formats",[]) if f.get("protocol","").startswith("m3u8")]
     muxed = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("height")]
     if muxed:

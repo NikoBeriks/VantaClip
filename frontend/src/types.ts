@@ -20,6 +20,11 @@ export interface HardwareStatus {
 }
 
 export interface JobItem {
+  author?:string
+  project_title?:string
+  processing_mode?:string
+  updated_at:number
+  candidates?:number
   metrics?: {elapsed:number; mode:string; current?:Record<string,number>; peaks:Record<string,number>; stages:Record<string,number>}
   checkpoint?: {notice?:string; clipmaster_result?:{status:string; clips:{status:string}[]}}
   id: string

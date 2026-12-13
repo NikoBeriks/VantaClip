@@ -496,6 +496,7 @@ def _pipeline(
                 cancel_event=cancel_event, max_height=10000,
                 progress_cb=lambda p, msg: report("audio" if p>=.85 else "ingesting", round(0.05 + p * 0.15, 3), msg),
             )
+            cp["author"] = {**ing.get("author",{}),**(cp.get("author") or {})}
             proj = store.update_project(
                 project_id,
                 title=ing["title"],
@@ -586,6 +587,14 @@ def _pipeline(
         atomic(media.local(proj_dir / "timeline_events.json"),json.dumps(events,ensure_ascii=False).encode())
         webcam_info = local_analysis.get("webcam_info") or {"has_webcam":False}
 
+    from ..ingest.stream import vod_metadata
+    from ..native.bridge import atomic
+    author = {**media.load(proj,"author.json",{}),**vod_metadata(source,fetch=False),**(cp.get("author") or {})}
+    if author:
+        cp["author"] = author
+        atomic(media.local(media.project_dir(project_id)/"author.json"), json.dumps(author,ensure_ascii=False).encode())
+        if author.get("login") and not proj["title"].startswith(author["login"]+" · "):
+            proj = store.update_project(project_id,title=author["login"]+" · "+proj["title"])
     source_key = stream.signature if stream else cm.digest([str(video_path),video_path.stat().st_size,video_path.stat().st_mtime_ns])
     if cp.setdefault("source_key",source_key) != source_key:
         raise RuntimeError("Изменился исходник")
@@ -850,7 +859,8 @@ def _pipeline(
                 # Auto-attach explicit editable Twitch banner from saved streamer profile (no duplicates)
                 if enable_brand and settings.get("auto_twitch_banner", True):
                     handles = editing.profile()
-                    if handles.get("twitch_nick", "").strip():
+                    nick = author.get("login") or ("" if VOD.fullmatch(source) else handles.get("twitch_nick","").strip())
+                    if nick:
                         saved_c = store.get_clip(clip_id)
                         if saved_c and "native_plan" in (saved_c.get("timeline") or {}):
                             tl_c = dict(saved_c["timeline"])
@@ -870,7 +880,7 @@ def _pipeline(
                                 else:
                                     bx, by, bscale, bpreset = 0.36, 0.14, 0.88, "twitch_purple"
                                 layers.append(dict(
-                                    kind="banner", preset=bpreset, animation="ease_out_slide",
+                                    kind="banner", preset=bpreset, animation="ease_out_slide", nick=nick,
                                     start=0.0, end=total_s, x=bx, y=by, scale=bscale,
                                 ))
                                 nplan["layers"] = layers
@@ -980,7 +990,8 @@ def _pipeline(
                     reasons=cand.get("reasons") or [cand.get("reason", "ClipMaster")],
                     aspect=aspect,
                     layout=editing.read_plan(cur_clip)["layout"],
-                    timeline=cur_clip["timeline"],
+                    timeline=dict(cur_clip["timeline"],author=author,moment_category=clip_record["category"],
+                                  review_required=bool(needs_fix),export_version=editing.version(cur_clip)),
                     export_path=str(out_mp4),
                     thumbnail_path=str(thumb_path) if thumb_path else None,
                     expected_version=editing.version(cur_clip),

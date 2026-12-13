@@ -122,7 +122,10 @@ def fetch_url_metadata(url: str) -> dict[str, Any]:
         game_hint = "cs2"
     elif "minecraft" in joined_ch:
         game_hint = "minecraft"
+    from .stream import VOD, author_fields
+    match = VOD.fullmatch(url)
     return {
+        "author": author_fields(match[1],data) if match else {},
         "id": data.get("id", ""),
         "title": data.get("title", "Untitled Stream"),
         "uploader": data.get("uploader", ""),
@@ -357,6 +360,7 @@ def ingest_source(
     return {
         "platform": platform,
         "title": meta.get("title", "Stream VOD"),
+        "author": meta.get("author",{}),
         "game_hint": meta.get("game_hint", "auto"),
         "chapters": meta.get("chapters", []),
         "video_path": str(video_path),

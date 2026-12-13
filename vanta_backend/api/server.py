@@ -746,6 +746,10 @@ def list_jobs_ep(compact: bool = False) -> dict[str, Any]:
             if compact:
                 checkpoint = j["checkpoint"]
                 result = checkpoint.get("clipmaster_result") or {}
+                project = db.execute("SELECT title FROM projects WHERE id=?",(j["project_id"],)).fetchone()
+                j.update(project_title=project[0] if project else None,author=(checkpoint.get("author") or {}).get("login"),
+                         processing_mode=(checkpoint.get("request") or {}).get("mode"),
+                         candidates=result.get("candidates_discovered",len(checkpoint["ranking"]) if checkpoint.get("ranking") is not None else None))
                 j["checkpoint"] = {"notice":checkpoint.get("notice"),"clipmaster_result":{
                     "status":result.get("status"),"clips":[{"status":c.get("status")} for c in result.get("clips",[])]}}
     return {"jobs": jobs}

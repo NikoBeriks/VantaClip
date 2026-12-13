@@ -8,6 +8,11 @@ interface Props {
   clearFilter: () => void
   onOpenClipInEditor: (clip: ClipItem) => void
 }
+const categories:Record<string,string>={story:'История',sad:'Грустный момент',heartfelt:'Душевный момент',dialogue:'Диалог',
+  funny_dialogue:'Смешной диалог',funny:'Юмор',epic:'Эпизод игры',insight:'Наблюдение',game_clutch:'Решающий момент',
+  emotional_reaction:'Реакция',emotional:'Эмоции',unexpected:'Неожиданность',sarcasm:'Сарказм',provocation:'Провокация'}
+const category=(c:ClipItem)=>c.timeline?.moment_category||c.timeline?.category||c.timeline?.edit_plan?.moment_category||''
+const duration=(c:ClipItem):number=>c.timeline?.native_plan?.segments?.reduce((t:number,s:any)=>t+s.end-s.start,0)??c.end_time-c.start_time
 
 export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props) {
   const [clips, setClips] = useState<ClipItem[]>([])
@@ -19,10 +24,11 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
   const [query, setQuery] = useState('')
   const [aspect, setAspect] = useState('')
   const [order, setOrder] = useState('date')
-  const visible = clips.filter(c => (!filter || filter === c.project_id) && c.export_path && (!aspect || c.aspect === aspect)
-    && (c.title + ' ' + c.project_title).toLowerCase().includes(query.toLowerCase()))
+  const [kind,setKind]=useState('')
+  const visible = clips.filter(c => (!filter || filter === c.project_id) && (!kind||kind===category(c)) && (!aspect || c.aspect === aspect)
+    && (c.title + ' ' + c.project_title+' '+(c.timeline?.author?.login||'')).toLowerCase().includes(query.toLowerCase()))
   if (order === 'title') visible.sort((a,b) => a.title.localeCompare(b.title))
-  if (order === 'duration') visible.sort((a,b) => (b.end_time - b.start_time) - (a.end_time - a.start_time))
+  if (order === 'duration') visible.sort((a,b) => duration(b)-duration(a))
   const show = (c:ClipItem) => { setActivePreview(c); window.scrollTo({top:0}); document.querySelector('.main-area')?.scrollTo({top:0}) }
   const action = (id:string, name:'export'|'open'|'reveal') => api.fileAction(id, name)
     .then(r => setMsg(r.ok && name === 'export' ? 'Копия сохранена' : '')).catch(e => setMsg(e.message))
@@ -68,6 +74,9 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
         <h1>Нарезки</h1>
         {filter && <button onClick={clearFilter}>Все проекты</button>}
         <input aria-label="Поиск" placeholder="Клип или проект" value={query} onChange={e => setQuery(e.target.value)}/>
+        <select aria-label="Категория" value={kind} onChange={e=>setKind(e.target.value)}>
+          <option value="">Все моменты</option>{Array.from(new Set(clips.map(category).filter(Boolean))).map(k=>
+            <option key={k} value={k}>{categories[k]||k}</option>)}</select>
         <select aria-label="Формат" value={aspect} onChange={e => setAspect(e.target.value)}>
           <option value="">Все форматы</option>{['9:16','16:9','1:1','4:5'].map(x => <option key={x}>{x}</option>)}
         </select>
@@ -83,7 +92,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
           <div style={{ flex: 1, minWidth: 240, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontWeight: 700, fontSize: 16 }}>{activePreview.title}</div>
             <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
-              {activePreview.aspect} · {activePreview.layout} · {(activePreview.end_time - activePreview.start_time).toFixed(1)}s
+              {activePreview.aspect} · {duration(activePreview).toFixed(1)} с
             </div>
             <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', wordBreak: 'break-all' }}>
               {activePreview.export_path}
@@ -103,12 +112,14 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
 
       {visible.length === 0 ? (
         <div className="card" style={{ color: 'var(--muted)' }}>
-          Нет готовых клипов с такими параметрами.
+          Нет клипов с такими параметрами.
         </div>
       ) : (
         <div className="grid-3">
           {visible.map((c) => {
             const qc = qcMap[c.id]
+            const stale=!!c.timeline?.editor_document&&c.timeline?.native_version!==c.timeline?.export_version
+            const status=c.timeline?.studio_status
             return (
               <div key={c.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {c.thumbnail_path ? (
@@ -116,20 +127,21 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                     src={clipUrl(c.id) + '/thumbnail'} loading="lazy"
                     alt={c.title}
                     style={{ width: '100%', height: 150, objectFit: 'cover', borderRadius: 8, cursor: 'pointer' }}
-                    onClick={() => show(c)}
+                    onClick={() => c.export_path?show(c):onOpenClipInEditor(c)}
                   />
                 ) : (
                   <div
-                    onClick={() => show(c)}
+                    onClick={() => c.export_path?show(c):onOpenClipInEditor(c)}
                     style={{ height: 150, borderRadius: 8, background: 'var(--obsidian-3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted)', cursor: 'pointer' }}
                   >
-                    MP4 Превью
+                    {c.export_path?'Смотреть MP4':'Открыть монтаж'}
                   </div>
                 )}
                 <div style={{ fontWeight: 700, fontSize: 14 }}>{c.title}</div>
                 <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                  {c.project_title || c.project_id} · {c.aspect} · {(c.end_time - c.start_time).toFixed(1)}s
+                  {c.timeline?.author?.login||c.project_title||'Автор не указан'} · {c.aspect} · {duration(c).toFixed(1)} с
                 </div>
+                <small>{categories[category(c)]||category(c)||'Момент'} · {status|| (stale?'Есть правки после экспорта':qc?.ok===false||c.timeline?.review_required?'Требуется просмотр':c.export_path?'Готово':'План')}</small>
                 {qc && (
                   <div className={`badge ${qc.ok ? 'ok' : ''}`}>
                     {qc.ok ? `QC OK · ${qc.mean_volume_db} dB` : `QC: ${(qc.issues || []).join(', ')}`}
@@ -144,11 +156,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                   <button className="btn" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => onOpenClipInEditor(c)}>
                     Редактор
                   </button>
-                  <button className="btn" style={{ fontSize: 11, padding: '6px 10px' }} onClick={() => runQc(c.id)}>
-                    QC
-                  </button>
-                  <button onClick={() => action(c.id,'export')}>Экспорт
-                  </button>
+                  {c.export_path&&<button onClick={() => stale?onOpenClipInEditor(c):action(c.id,'export')}>{stale?'Экспорт правок…':'Экспорт'}</button>}
                   <button
                     className={`btn ${ratings[c.id] === 1 ? 'primary' : ''}`}
                     style={{ fontSize: 11, padding: '6px 9px' }}
@@ -165,10 +173,14 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                   >
                     👎
                   </button>
+                </div>
+                <details><summary>Подробнее и другие действия</summary>
+                  <p>{c.reasons?.join(' · ')} · Оценка {c.score}</p>
+                  {c.export_path&&<button onClick={()=>runQc(c.id).catch(e=>setMsg(e.message))}>Проверить качество</button>}
                   <button className="btn" style={{ fontSize: 11, padding: '6px 10px', color: 'var(--err)' }} onClick={() => delClip(c.id)}>
                     Удалить
                   </button>
-                </div>
+                </details>
               </div>
             )
           })}

@@ -136,6 +136,7 @@ export const api = {
   clipmasterRead: (body: Record<string, unknown> = {}) =>
     req<any>('/api/native/clipmaster/read', { method: 'POST', body: JSON.stringify(body) }),
   clipmasterAuto: (body: {
+    author_login?: string
     project_id?: string | null
     source_url?: string | null
     mode?: "smart" | "full"
