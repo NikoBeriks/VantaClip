@@ -63,13 +63,18 @@ def _deduplicate_candidates(items: list[dict[str, Any]], min_gap_sec: float = 12
     """Cross-stream deduplication: removes overlapping time ranges and repeated dialogue."""
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
-    ordered = sorted(items, key=lambda x: (-float(x.get("cm_score", x.get("score", 0))), -(x["end"] - x["start"])))
+    def contained_tail(x):
+        return not x.get("closed_arc") and any(
+            arc.get("closed_arc") and arc["start"] <= x["start"] and x["end"] <= arc["end"]+.5 for arc in items)
+    ordered = sorted(items, key=lambda x: (contained_tail(x), -float(x.get("cm_score", x.get("score", 0))), -(x["end"] - x["start"])))
     for item in ordered:
         s0, s1 = float(item["start"]), float(item["end"])
         toks = _word_tokens(item.get("text", ""))
         dup_reason = None
         for prev in accepted:
             p0, p1 = float(prev["start"]), float(prev["end"])
+            if semantics.distinct_arcs(prev,item):
+                continue
             # Time overlap or too close
             if s0 < p1 + min_gap_sec and p0 < s1 + min_gap_sec:
                 dup_reason = "HLT-05: overlapping or adjacent candidate window"

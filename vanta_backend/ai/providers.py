@@ -252,6 +252,12 @@ def unbilled_key_verified(key, secrets: SecretStore | None = None):
     return False
 
 
+class Availability(tuple):
+    """Support (ok, reason) unpacking and boolean checks without truthy failure tuples."""
+    def __bool__(self):
+        return self[0]
+
+
 class UnifiedLLMClient:
     """Calls local or verified-free cloud LLMs with strict Free Only enforcement, caching, and quota protection."""
 
@@ -272,7 +278,10 @@ class UnifiedLLMClient:
             return self.secrets.get_secret(s_name, env_fallback=None if self.cfg.strict_route else env_name)
         return None
 
-    def is_available(self) -> tuple[bool, str]:
+    def is_available(self) -> Availability:
+        return Availability(self._availability())
+
+    def _availability(self) -> tuple[bool, str]:
         prov = self.cfg.provider
         kind = PROVIDER_DEFAULTS.get(prov, {}).get("kind", "custom")
         if self.cfg.mode == "local" and kind != "local":

@@ -25,16 +25,20 @@ PATTERNS = {
     "conflict": r"однако|проблема|но тут|вдруг|испугал|страшно|потерял|except|suddenly",
     "turn": r"оказал[аои]|на самом деле|и тут|внезапно|представляешь|вместо|не ожидал|вот это поворот|turns out|instead",
     "resolution": r"в итоге|закончил[ао]|с тех пор|так и жив|в конце концов|в результате|теперь я|так я понял|ever since|finally|in the end",
-    "reaction": r"не верю|ничего себе|вот это да|да ладно|серьезно\?|ахах|обалдеть|no way|oh wow",
-    "funny": r"шутк|смешн|ржу|угар|ирони|перепутал|оговорил|хохот|прикол|пошутил|смеял|joke|hilarious|laugh",
-    "sad": r"груст|скучаю|больно вспоминать|умер|слез|тоску|больше нет|плака|i miss|heartbroken",
+    "reaction": r"не верю|ничего себе|жесть|капец|офиге|охрене|в смысле|ахаха|хо-хо-хо|вот это да|да ладно|серьезно\?|ахах|обалдеть|no way|oh wow",
+    "funny": r"ахах|х[ао]-х[ао]-х[ао]|орнул|кекнул|шутк|смешн|ржу|угар|ирони|перепутал|оговорил|хохот|прикол|пошутил|смеял|joke|hilarious|laugh",
+    "sad": r"груст|скучаю|больно вспоминать|\bумер(?:ла|ли)?\b|(?<!до )\bслез(?:ы|а|у|ами|ах)?\b|тоску|больше нет|плака|i miss|heartbroken",
     "heartfelt": r"благодар|помог мне|поддержал|горжусь|люблю|трогат|ностальг|от всего сердца|до сих пор помню|grateful|proud of",
-    "emotional": r"счастлив|в восторге|разочаров|обидно|испугал|боюсь|возмущ|отлегло|радост|я в шоке|terrified|relieved",
+    "emotional": r"счастлив|в восторге|разочаров|обидно|испугал|мне страшно|нечестно|бесит|боюсь|возмущ|отлегло|радост|я в шоке|terrified|relieved",
     "question": r"\?|чат спрашивает|вопрос из чата|как считаешь|почему ты|что думаешь|what if",
     "dialogue": r"не соглас|возраж|ты же сказал|я считаю|скажи честно|по-твоему|спорим|disagree",
-    "epic": r"клатч|один против|эйс\b|мировой рекорд|на последней секунде|невероятн[а-я]* побед|баг\b|clutch|1v[345]|world record",
+    "epic": r"клатч|затащил|вантап|камбэк|камбек|один против|эйс\b|мировой рекорд|на последней секунде|невероятн[а-я]* побед|баг\b|clutch|1v[345]|world record",
     "insight": r"советую|интересный факт|знаете ли вы|я понял|главное в жизни|секрет в том|мораль|важно понять|my advice|i realized",
-    "routine": r"убил|килл|фраг|стро[ию]|блок[аи]?|копаю|крафт|лут|перезаря|минус один|killed|building|mining",
+    "praise": r"гениальн|шикарн|прекрасн|потрясающ|аплодирую|спасибо огромное|лучший план",
+    "contrast": r"ну (?:да|зато)|конечно|никто же|опять|зато|а там|как всегда|ожидаемо",
+    "fail": r"(?:ноль|0) (?:кил|фраг)|промазал|слил|врезал|упал|забыл|тупанул|не попал|фейл|опоздал",
+    "gameplay": r"флеш[ке]|мид\b|awp|раунд|смок|читер|фраг|спавн|тиммейт|банит|телепорт|затащи",
+    "routine": r"убил|килл|фраг|стро[ию]|блок[аи]?|копаю|крафт|лут|перезаря|минус один|фармлю|спавню|killed|building|mining",
 }
 MATCH = {k: re.compile(v, re.I) for k, v in PATTERNS.items()}
 STAGES = ("setup", "context", "development", "conflict", "turn", "resolution", "reaction")
@@ -119,7 +123,14 @@ def _describe(rows, events, start, end):
     return unique, beats, pauses[:6], set(marks), len(facts) > sum(e["kind"] == "asr" for e in unique)
 
 
-def _local(rows, evidence, beats, flags):
+def _local(rows, evidence, beats, flags, pause=False):
+    # Irony needs a contradiction. Game vocabulary or praise alone is weak evidence.
+    ironic = ("contrast" in flags and
+              ("praise" in flags and bool(flags & {"fail", "gameplay"}) or
+               "fail" in flags and "gameplay" in flags and
+               any(re.search(r"\b(?:я|мне|меня)\b", r["text"], re.I) for r in rows)))
+    if ironic:
+        flags = flags | {"funny", "turn"}
     words = TOKEN.findall(" ".join(r["text"] for r in rows).casefold())
     unique = len(set(words))
     story = "setup" in beats
@@ -136,10 +147,17 @@ def _local(rows, evidence, beats, flags):
     developed = bool(flags & {"context", "development", "conflict"})
     dense = unique >= 8 and unique / max(1, len(words)) >= .32
     complete = bool(rows and re.search(r'[.!?…]["»]?\s*$', rows[-1]["text"])) and not rows[-1]["text"].rstrip().endswith(("...", "…", "?"))
+    # Long narratives can repeat names and settings, but still need distinct
+    # utterances and an ordered ending. Repeated chat and shouts cannot qualify.
+    if closed and len(rows) >= 8 and unique >= 20 and (twist or emotional or developed):
+        dense |= len({re.sub(r"\d+", "", r["text"].casefold()) for r in rows}) >= 4
+    if rows and pause and not re.search(r"(?:[?…,:-]|\.\.\.|\b(?:и|а|но|или|чтобы|что|как|в|на|с|из|это))\s*$", rows[-1]["text"], re.I):
+        complete = True
+    exchange = len(rows) >= 3 and reaction and bool(flags & {"gameplay", "fail", "conflict"})
     value = (closed and (developed or twist or emotional) or
-             emotional and (developed or twist or "insight" in flags) or
+             emotional and (developed or twist or "insight" in flags or exchange) or
              "funny" in flags and (twist or reaction or dialogue) or
-             dialogue and (twist or dispute and developed or developed and "context" in flags or reaction) or
+             dialogue and (twist or "fail" in flags or dispute and developed or developed and "context" in flags or reaction) or
              "epic" in flags and (twist or reaction) and visual or
              "insight" in flags and developed or twist and (reaction or developed))
     reason = None
@@ -168,8 +186,10 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
     times = [e["start"] for e in events]
     pool, dropped = {}, Counter()
 
-    def offer(lo, hi, seed=None, narrative=False):
+    def offer(lo, hi, seed=None, narrative=False, resolved=False):
         a, b = max(0, lo-.18), min(duration, hi+.38)
+        if narrative and hi-lo <= 300 and b-a > 300:
+            a,b = lo,hi
         # Padding must not pull the next unrelated sentence into the story.
         k = bisect_left(starts, hi)
         if k < len(rows):
@@ -193,7 +213,10 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
         evidence, beats, pauses, flags, sampled = _describe(part, nearby, a, b)
         if not evidence:
             return
-        cats, axes, rejection = _local(part, evidence, beats, flags)
+        pause = (starts[j] if j < len(rows) else duration) - b >= .45
+        cats, axes, rejection = _local(part, evidence, beats, flags, pause)
+        if narrative and not resolved:
+            rejection = "Нет подтверждённой развязки"
         if (not narrative and any(y-x > 12 for x, y in pauses)
                 and not any(e["kind"] in {"ocr", "game"} for e in evidence)):
             rejection = "Длинная пауза без подтверждённого события"
@@ -212,8 +235,10 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
             priority += 25  # Seek visual verification, never qualify on OCR alone.
         if categories and set(categories).intersection(cats):
             priority += 100
+        if resolved and not rejection:
+            priority += 200  # preserve complete arcs through bounded pool eviction
         item = dict(start=a, end=b, score=score, cm_score=score, categories=cats, axes=axes, evidence=evidence,
-                    beats=beats, pauses=pauses, context=context, text=text[:650], local_reject=rejection,
+                    closed_arc=bool(resolved and not rejection), beats=beats, pauses=pauses, context=context, text=text[:650], local_reject=rejection,
                     priority=priority, game=(seed or {}).get("game", "auto"))
         if seed and seed.get("_tile"):
             item.update(_tile=seed["_tile"], tile_time=(seed["start"]+seed["end"])/2)
@@ -221,31 +246,38 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
         if len(pool) > limit*8:
             del pool[min(pool, key=lambda key: pool[key]["priority"])]
 
-    # One open thread follows the actual source clock across Smart window boundaries.
-    opened = None
+    # Bounded nested threads. Use lexical overlap for a return to a named
+    # subject, falling back to the most recently introduced thread.
+    opened = []
+    def terms(row):
+        return {w[:5] for w in TOKEN.findall(row["text"].lower()) if len(w)>=4
+                and w[:5] not in {"потом","итоге","однаж","когда","истор","расск","вдруг","оказа"}}
+
     for i, row in enumerate(rows):
         if i % 64 == 0:
             check()
         flags = tags(row["text"])
-        if opened is not None and (row["end"]-starts[opened] > 299 or row["start"]-rows[i-1]["end"] > 30):
-            offer(starts[opened], rows[i-1]["end"], narrative=True)
-            opened = None
-        if "setup" in flags and opened is None:
-            opened = i
-        if opened is not None and i > opened and "resolution" in flags:
+        while opened and (row["end"]-starts[opened[0]] > 300 or row["start"]-rows[i-1]["end"] > 30):
+            offer(starts[opened.pop(0)], rows[i-1]["end"], narrative=True)
+        if "setup" in flags and not (opened and "reaction" in flags):
+            opened.append(i)
+            opened = opened[-8:]
+        if opened and i > opened[-1] and "resolution" in flags:
+            subject = terms(row)
+            first = max(opened, key=lambda n: (len(subject & terms(rows[n])), n))
+            opened.remove(first)
             last = i
             for nxt in rows[i+1:i+4]:
-                if nxt["start"]-rows[last]["end"] > 5 or not (
+                if nxt["end"]-starts[first] > 300 or ("setup" in tags(nxt["text"]) and "heartfelt" not in tags(nxt["text"])) or nxt["start"]-rows[last]["end"] > 5 or not (
                         tags(nxt["text"]) & {"reaction", "sad", "heartfelt", "emotional", "funny"}
                         or not rows[last]["text"].rstrip().endswith((".", "!", "?"))):
                     break
                 last += 1
-            offer(starts[opened], rows[last]["end"], narrative=True)
-            opened = None
+            offer(starts[first], rows[last]["end"], narrative=True, resolved=True)
         if flags - {"routine", "development", "context"} or i % 6 == 0:
-            left = opened if opened is not None else max(0, i-2)
+            left = opened[-1] if opened else max(0, i-2)
             right = min(len(rows)-1, i+2)
-            if opened is None:
+            if not opened:
                 for k in range(i, left, -1):
                     if rows[k]["start"]-rows[k-1]["end"] > 12:
                         left = k
@@ -255,14 +287,14 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
                     right = k-1
                     break
             offer(starts[left], rows[right]["end"])
-    if opened is not None:
-        offer(starts[opened], rows[-1]["end"], narrative=True)
+    for first in opened:
+        offer(starts[first], rows[-1]["end"], narrative=True)
     for seed in seeds:
         check()
         offer(seed["start"], seed["end"], seed)
     batch = []
     for item in sorted(pool.values(), key=lambda c: -c["priority"]):
-        if any(min(item["end"], c["end"])-max(item["start"], c["start"]) >
+        if any(not distinct_arcs(item,c) and min(item["end"], c["end"])-max(item["start"], c["start"]) >
                .55*min(item["end"]-item["start"], c["end"]-c["start"]) for c in batch):
             continue
         if "_tile" not in item:
@@ -275,6 +307,11 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
         if len(batch) == limit:
             break
     return batch, dict(dropped)
+
+
+def distinct_arcs(a,b):
+    return (a.get("closed_arc") and b.get("closed_arc")
+            and abs(a["start"]-b["start"]) > 1 and abs(a["end"]-b["end"]) > 1)
 
 
 def director(categories, preferences):
