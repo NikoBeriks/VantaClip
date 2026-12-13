@@ -7,6 +7,7 @@ from pydantic import Field
 from . import editing, media
 from .contract import Color, Key, Model, Plan, Scale, Span, Unit, require
 from ..config import ASSETS_DIR
+from ..core.branding import resolve_overlay_placeholders
 from ..video.banners import build_rotating_profile_banners
 from ..video.layouts import compute_layout_geometry
 
@@ -131,9 +132,20 @@ def migrate(clip, kind, length, transcript):
         banners = build_rotating_profile_banners(editing.profile(),layout_id=plan["layout"],
                                                  aspect=plan["aspect"],clip_dur=total)
     layers = []
+    handles = None
     for kind_name, items in (("banner",banners), ("sticker",tl.get("stickers", projected["stickers"])),
                              ("text",tl.get("overlays"))):
         for raw in items or []:
+            if kind_name == "text" and raw.get("kind", "text") == "text" and (
+                    "{" in str(raw.get("text", "")) or "{" in str(raw.get("alt_texts", ""))):
+                if handles is None:
+                    handles = editing.profile().copy()
+                    handles["twitch_nick"] = (tl.get("author") or {}).get("login") or handles.get("twitch_nick", "")
+                # Resolve once so that a later profile change cannot change the saved edit.
+                resolved = resolve_overlay_placeholders([{**raw, "visible": True}], handles,
+                                                        clip_title=clip["title"] or "")
+                raw = ({**resolved[0], "visible": raw.get("visible", True)} if resolved
+                       else {**raw, "visible": False})
             item = {k:v for k,v in raw.items() if k in Surface.model_fields}
             mode = raw.get("timing_mode", "custom" if kind_name=="sticker" else "full")
             start = raw.get("delay",raw.get("start_sec",0.))

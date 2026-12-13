@@ -9,6 +9,22 @@ from vanta_backend.ai.clipmaster_pipeline import _choose_professional_layout
 
 
 class Editing(unittest.TestCase):
+    def test_legacy_overlay_uses_vod_author_and_keeps_unresolved_layers(self):
+        from vanta_backend.native import document
+        clip = dict(id="0123456789ab", title="Final", layout="blur_backdrop", aspect="9:16",
+                    start_time=10., end_time=20., timeline=dict(author=dict(login="vod_owner"),
+                    overlays=[dict(id="handle", text="{twitch} · {clip_title}", x=.5, y=.1),
+                              dict(id="later", text="{telegram}", x=.5, y=.2),
+                              dict(id="hidden", text="{twitch}", visible=False, x=.5, y=.3)]))
+        with patch.object(editing, "profile", return_value={"twitch_nick": "other"}):
+            doc = document.migrate(clip, "clean", 10., {})
+            self.assertEqual(doc["layers"][0]["text"], "@vod_owner · Final")
+            self.assertEqual(doc["layers"][1]["text"], "{telegram}")
+            self.assertFalse(doc["layers"][1]["visible"])
+            self.assertFalse(doc["layers"][2]["visible"])
+            self.assertEqual(clip["timeline"]["overlays"][0]["text"], "{twitch} · {clip_title}")
+            self.assertEqual(len(document.options(doc, 10., 20.)["overlays"]), 1)
+
     def test_manual_handle_survives_without_profile(self):
         with patch.object(editing, "profile", return_value={}):
             timeline, _ = editing.merge_studio_edits(None, 800, 810, "9:16", "blur_backdrop",
