@@ -126,7 +126,7 @@ def _detect_faces_in_frame(frame_bgr: np.ndarray, width: int, height: int) -> li
 
 def _expand_face_to_webcam_crop(cx: float, cy: float, fw: float, fh: float) -> dict[str, float]:
     """Expand a detected human face box cleanly to a head-and-shoulders webcam framing ROI."""
-    crop_w = max(0.20, min(0.46, fw * 2.6))
+    crop_w = max(0.205, min(0.46, fw * 2.6))
     crop_h = max(0.24, min(0.50, fh * 2.5))
     # Slightly favor below the face (shoulders) and a bit of headroom above
     x0 = max(0.0, min(1.0 - crop_w, cx - crop_w * 0.5))
@@ -149,6 +149,49 @@ def _corner_from_center(cx: float, cy: float) -> str | None:
     if cx > 0.65 and cy > 0.55:
         return "bottom_right"
     return "center"
+
+
+def _overlay_boundary(samples, cx, cy, fw, fh):
+    """Locate a persistent rectangular edge or circular frame surrounding the face."""
+    if len(samples) < 3 or fw > .28 or fh > .39:
+        return None
+    w, h = 640, round(640 * samples[0][1].shape[0] / samples[0][1].shape[1])
+    edges = []
+    for _, frame in samples:
+        gray = cv2.cvtColor(cv2.resize(frame, (w, h)), cv2.COLOR_BGR2GRAY)
+        edges.append(cv2.dilate(cv2.Canny(gray, 55, 135), np.ones((3, 3), np.uint8)) > 0)
+    stable = np.mean(edges, axis=0) >= .7
+    x, y = round(cx*w), round(cy*h)
+    dx, dy = max(6, round(fw*w*.58)), max(6, round(fh*h*.58))
+    if not (dx < x < w-dx and dy < y < h-dy):
+        return None
+
+    def edge(scores, pos, step, gap, limit):
+        indexes = [i for i in range(pos+step*gap, pos+step*limit, step) if 0 <= i < len(scores)]
+        best = max(indexes, key=lambda i: scores[i], default=None)
+        if best is not None and scores[best] >= .6:
+            return best
+        return None
+
+    xs = stable[y-dy:y+dy].mean(axis=0)
+    ys = stable[:, x-dx:x+dx].mean(axis=1)
+    sides = [edge(scores, pos, sign, gap, int(size*.28))
+             for scores, pos, gap, size in ((xs,x,dx,w),(ys,y,dy,h)) for sign in (-1,1)]
+    if sum(v is not None for v in sides) >= 3:
+        left, right, top, bottom = sides
+        left, right = left or 0, right or w
+        top, bottom = top or 0, bottom or h
+        bw, bh = (right-left)/w, (bottom-top)/h
+        if fw*1.25 < bw < .47 and fh*1.25 < bh < .53:
+            bw, bh = max(.205,bw), max(.205,bh)
+            return dict(x=min(left/w,1-bw), y=min(top/h,1-bh), w=bw, h=bh)
+    # Ring evidence requires support around the whole circumference, including diagonals.
+    angles = np.arange(48)*math.pi/24
+    for radius in range(max(dx,dy)+2, min(x,w-x,y,h-y,int(.22*h)), 2):
+        rim = stable[y+(radius*np.sin(angles)).astype(int), x+(radius*np.cos(angles)).astype(int)]
+        if rim.mean() > .69 and all(q.mean() >= .5 for q in np.split(rim,4)):
+            return _expand_face_to_webcam_crop(cx,cy,2*radius/w/2.6,2*radius/h/2.5)
+    return None
 
 
 def detect_face_track(
@@ -206,7 +249,10 @@ def detect_face_track(
                 for cl in clusters:
                     mcx = sum(item["cx"] for item in cl) / len(cl)
                     mcy = sum(item["cy"] for item in cl) / len(cl)
-                    if math.hypot(f["cx"] - mcx, f["cy"] - mcy) < 0.16:
+                    if math.hypot(f["cx"] - mcx, f["cy"] - mcy) < 0.09:
+                        if cl[-1]["t"] == f["t"]:
+                            placed = True
+                            break
                         cl.append(f)
                         placed = True
                         break
@@ -225,7 +271,7 @@ def detect_face_track(
     for cl in sorted(clusters, key=len, reverse=True):
         # Criterion 1: Temporal persistence (>= 40% of frames, at least 3 hits)
         min_hits = max(3, int(math.ceil(total_frames * 0.40)))
-        if len(cl) < min_hits:
+        if len(cl) < min_hits or cl[-1]["t"] - cl[0]["t"] < dur * .4:
             continue
 
         avg_cx = sum(p["cx"] for p in cl) / len(cl)
@@ -237,10 +283,12 @@ def detect_face_track(
         # Criterion 2: Spatial stability (a real webcam stays in a fixed rectangle)
         std_cx = math.sqrt(sum((p["cx"] - avg_cx) ** 2 for p in cl) / len(cl))
         std_cy = math.sqrt(sum((p["cy"] - avg_cy) ** 2 for p in cl) / len(cl))
-        if std_cx > 0.08 or std_cy > 0.08:
+        if max(std_cx, std_cy) > .04 or np.std([p["w"] for p in cl]) > .26 * avg_fw:
             continue
 
-        crop = _expand_face_to_webcam_crop(avg_cx, avg_cy, avg_fw, avg_fh)
+        crop = _overlay_boundary(sampled_frames, avg_cx, avg_cy, avg_fw, avg_fh)
+        if not crop:
+            continue
 
         # Criterion 3: Liveness check (reject static PNGs, anime avatars, logos!)
         rx0 = max(0, int(crop["x"] * width))
@@ -249,6 +297,9 @@ def detect_face_track(
         ry1 = min(height, int((crop["y"] + crop["h"]) * height))
         diffs: list[float] = []
         prev_gray: np.ndarray | None = None
+        # Only motion inside the face counts. Moving gameplay around a PNG does not.
+        rx0, rx1 = [int(width * (avg_cx + k * avg_fw)) for k in (-.34, .34)]
+        ry0, ry1 = [int(height * (avg_cy + k * avg_fh)) for k in (-.34, .34)]
         for _, frm in sampled_frames:
             roi = frm[ry0:ry1, rx0:rx1]
             if roi.size == 0:
@@ -259,7 +310,7 @@ def detect_face_track(
             prev_gray = g
 
         mean_motion = sum(diffs) / max(len(diffs), 1)
-        if mean_motion < 1.0:
+        if mean_motion < 2.0 or not diffs or np.median(diffs) < 1.5:
             rejected_static += 1
             continue
 

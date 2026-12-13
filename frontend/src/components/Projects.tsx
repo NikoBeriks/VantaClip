@@ -3,7 +3,7 @@ import { api, clipUrl } from '../api'
 
 const states = { busy:'В обработке', active:'В работе', completed:'Завершён', archive:'В архиве', blocked:'Размер недоступен' }
 type Project = { id:string; title:string; state:keyof typeof states; archived:boolean; duration:number; updated_at:number
-  count:number; drafts:number; size:number; thumb?:string; unused:number; restorable:boolean }
+  count:number; drafts:number; size:number; thumb?:string; unused:number; editable?:number; restorable:boolean }
 type FileRow = {path:string; bytes:number}
 type Preview = {action:string; token:string; bytes:number; projects:(Project & {files:FileRow[]; preserved:FileRow[]})[]}
 const size = (n:number) => n >= 2**30 ? (n/2**30).toFixed(2)+' ГиБ' : n >= 2**20 ? (n/2**20).toFixed(1)+' МиБ' : n.toLocaleString('ru')+' Б'
@@ -99,6 +99,7 @@ export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:st
             {!archive && <button onClick={()=>open(p.id)}>Моменты</button>}
             {!archive && !!p.count && <button disabled={locked} onClick={()=>prepare([p.id],'finish')}>Завершить проект</button>}
           </div>
+          {!!p.editable && <small>Чистые фрагменты · {size(p.editable)}</small>}
           <details>
             <summary>Действия {p.unused>0 && '· кэш '+size(p.unused)}</summary>
             <form className="row" onSubmit={e=>{e.preventDefault(); void rename(p,String(new FormData(e.currentTarget).get('title')))}}>
@@ -108,6 +109,7 @@ export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:st
             <div className="row">
               {p.restorable && <button disabled={locked} onClick={()=>api.changeProject(p.id,'restore').then(queue).catch(e=>setError(e.message))}>Загрузить исходник Twitch</button>}
               <button disabled={locked || !p.unused} onClick={()=>prepare([p.id],'clean')}>Очистить кэш</button>
+              {!!p.editable && <button className="danger" disabled={locked} onClick={()=>prepare([p.id],'discard_sources')}>Удалить чистые фрагменты</button>}
               <button className="danger" disabled={locked} onClick={()=>prepare([p.id],'delete')}>Удалить проект</button>
             </div>
           </details>
@@ -115,9 +117,9 @@ export function Projects({archive,open,watch,queue}:{archive:boolean;open:(id:st
       </article>
     })}</div>
     {plan && <dialog ref={dialog} onCancel={e=>{e.preventDefault(); if(!busy)setPlan(undefined)}}>
-      <h2>{plan.action==='delete'?'Удалить проекты и результаты?':plan.action==='finish'?'Завершить проект?':'Очистить временные файлы?'}</h2>
-      <p>{plan.action==='delete'?'Записи проектов, история и перечисленные файлы будут удалены безвозвратно.':
-        plan.action==='finish'?'После проверки MP4 проект попадёт в архив. Готовые клипы, субтитры, планы и история сохранятся. Повторная загрузка зависит от доступности записи Twitch.':
+      <h2>{plan.action==='discard_sources'?'Удалить чистые фрагменты?':plan.action==='delete'?'Удалить проекты и результаты?':plan.action==='finish'?'Завершить проект?':'Очистить временные файлы?'}</h2>
+      <p>{plan.action==='discard_sources'?'Без полной записи останется монтаж поверх готового MP4. Снять встроенные слои и восстановить обрезанные области будет нельзя. Действие необратимо.':plan.action==='delete'?'Записи проектов, история и перечисленные файлы будут удалены безвозвратно.':
+        plan.action==='finish'?'В архиве останутся MP4, чистые фрагменты, субтитры и монтаж. Для старых проектов сохранение фрагментов может потребовать дополнительного места.':
         'Исходник, готовые клипы и результаты анализа сохранятся.'}</p>
       <strong>К удалению · {size(plan.bytes)}</strong>
       <div className="manifest">{plan.projects.map(p=><div key={p.id}><h3>{p.title}</h3>

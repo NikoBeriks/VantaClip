@@ -349,6 +349,8 @@ def _legacy_pipeline(job_id, start_sec, end_sec, auto_render, cancel):
                     timeline=timeline,
                 )
                 out_mp4 = EXPORTS_DIR / proj_id / f"{clip['id']}_{aspect.replace(':', 'x')}.mp4"
+                from ..core.fragments import capture
+                capture(clip, proj["video_path"], cancel=cancel)
                 render_clip(
                     video_path=Path(proj["video_path"]), cancel_event=cancel,
                     transcript=tr,
@@ -1225,6 +1227,8 @@ def batch_render_ep(project_id: str, req: BatchRenderRequest) -> dict[str, Any]:
             },
         )
         out_mp4 = EXPORTS_DIR / project_id / f"{clip['id']}_{req.aspect.replace(':', 'x')}.mp4"
+        from ..core.fragments import capture
+        capture(clip, proj["video_path"])
         r = render_clip(
             video_path=Path(proj["video_path"]),
             transcript=tr,

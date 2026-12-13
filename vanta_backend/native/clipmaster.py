@@ -319,6 +319,8 @@ def validate(packet, proposal):
         segments=spans, aspect=sel["aspect"], layout=chosen_layout,
         custom_regions=regions if chosen_layout == "freeform" else [],
         game_crop=crops["game"], cam1_crop=crops.get("cam1"),
+        split_ratio=(max(.30, min(.35, .5625 * crops["cam1"]["h"] / crops["cam1"]["w"]))
+                     if chosen_layout == "top_cam" and "cam1" in crops and sel["aspect"] == "9:16" else None),
         words=words, add_subtitles=bool(words), layers=layers,
         rotate_banners=bool(plan["brand_profile_id"]),
         mix=mix_cfg, framing=framing_cfg,

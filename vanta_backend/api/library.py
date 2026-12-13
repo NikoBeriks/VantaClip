@@ -20,7 +20,7 @@ restoring = {}
 
 class Operation(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=100)
-    action: Literal["delete", "finish", "clean"]
+    action: Literal["delete", "finish", "clean", "discard_sources"]
     token: str = ""
 
 

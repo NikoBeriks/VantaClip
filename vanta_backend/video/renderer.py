@@ -413,7 +413,7 @@ def render_clip(
     auto_qc_fix: bool = True,
     game_zoom: float | None = None,
     trim_stream_borders: bool = True,
-    enable_dynamic_pan: bool = True,
+    enable_dynamic_pan: bool = False,
     enable_dynamic_composition: bool = False,
     composition_segments: list[dict[str, Any]] | None = None,
     rotate_banners: bool = False,
@@ -497,7 +497,7 @@ def render_clip(
         framing_plan["focus_cx_norm"] = composition_segments[0]["focus_cx_norm"]
     elif composition_segments and len(composition_segments) >= 2:
         dyn_comp_info = {"enabled": True, "segments": composition_segments, "reason": "explicit_segments"}
-    elif (enable_dynamic_composition or (str(layout).lower() == "auto" and not force_layout)) and not has_real_cam and aspect == "9:16":
+    elif enable_dynamic_composition and not has_real_cam and aspect == "9:16":
         visual_transcript = transcript
         if direct:
             from copy import deepcopy

@@ -295,6 +295,7 @@ def compute_layout_geometry(
         bh = canvas_h - th
         boxes["cam1"] = {"x": 0, "y": 0, "w": canvas_w, "h": th, "fit": "cover", "src_crop": c1}
         boxes["game"] = {"x": 0, "y": th, "w": canvas_w, "h": bh, "fit": "cover", "src_crop": gc_dedup}
+        boxes["cam1"]["fit"] = boxes["game"]["fit"] = "contain"
     elif lid == "bottom_cam":
         sr = max(0.35, min(0.78, float(split_ratio if split_ratio is not None else 0.65)))
         th = _even(canvas_h * sr)
@@ -485,6 +486,16 @@ def build_layout_filtergraph(
             f"[lgame]{gpre}scale={gb['w']}:{gb['h']}:force_original_aspect_ratio=increase,"
             f"crop={gb['w']}:{gb['h']}:{_focus_x_expr(gb['w'])}:(ih-{gb['h']})/2[lgame_s]"
         )
+        if lid == "top_cam":
+            # Never crop a face to fill a wide box. Give HUD the full surviving game ROI.
+            cam_chain = (f"[lcam]{c_crop},scale={cw}:{cb['h']}:force_original_aspect_ratio=decrease,"
+                         f"pad={cw}:{cb['h']}:(ow-iw)/2:(oh-ih)/2:color=#080A0F,setsar=1[lcam_s]")
+            game_chain = (
+                f"[lgame]{gpre}split=2[plate][detail];"
+                f"[plate]scale={cw}:{gb['h']}:force_original_aspect_ratio=increase,crop={cw}:{gb['h']},"
+                "boxblur=12:2,eq=brightness=-0.16[bed];"
+                f"[detail]scale={cw}:{gb['h']}:force_original_aspect_ratio=decrease[sharp];"
+                "[bed][sharp]overlay=(W-w)/2:(H-h)/2,setsar=1[lgame_s]")
         stack = "[lcam_s][lgame_s]vstack=inputs=2" if lid in ("top_cam", "fixed_split") else "[lgame_s][lcam_s]vstack=inputs=2"
         divider_y = cb["h"] if lid in ("top_cam", "fixed_split") else gb["h"]
         fg = (

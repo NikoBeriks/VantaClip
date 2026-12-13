@@ -427,6 +427,17 @@ def analyze_intra_clip_segments(
             "reason": mode_reason,
         })
 
+    # Require two consecutive windows. Limit aim drift even on tracker jumps.
+    anchor = .5
+    for i, shot in enumerate(classified):
+        aimed = anchor + max(-.035, min(.035, (shot["focus_cx_norm"] - anchor) * .4))
+        shot["focus_cx_norm"] = anchor = round(aimed, 4)
+        if not any(0 <= j < len(classified) and classified[j]["reason"] == shot["reason"]
+                   for j in (i - 1, i + 1)):
+            shot.update(layout="blur_backdrop", game_zoom=1.)
+        shot["game_zoom"] = min(1.12, shot["game_zoom"])
+    min_segment_sec = max(6., min_segment_sec)
+
     # Merge adjacent segments with identical (layout, game_zoom)
     merged: list[dict[str, Any]] = []
     for seg in classified:
@@ -451,6 +462,8 @@ def analyze_intra_clip_segments(
         cleaned[1]["start"] = cleaned[0]["start"]
         cleaned.pop(0)
 
+    if len(cleaned) > 3:
+        return {"enabled": False, "segments": [], "reason": "unstable_scene"}
     if len(cleaned) < 2:
         return {"enabled": False, "segments": cleaned, "reason": "single_uniform_mode"}
 

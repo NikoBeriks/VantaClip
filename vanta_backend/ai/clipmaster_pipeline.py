@@ -224,13 +224,10 @@ def _parse_json_object(raw: str) -> dict[str, Any]:
 
 
 def _choose_professional_layout(aspect: str, webcam_present: bool, category: str) -> str:
-    if aspect == "16:9":
+    if aspect in ("16:9", "1:1"):
         return "fit_16_9"
-    if aspect == "1:1":
-        return "top_cam" if webcam_present else "fit_16_9"
-    # 9:16 vertical
     if webcam_present:
-        return "top_cam" if category in ("funny_dialogue", "sarcasm", "provocation", "emotional_reaction") else "circle_cam"
+        return "top_cam"
     return "blur_backdrop"
 
 
@@ -283,7 +280,7 @@ def _build_clipmaster_plan_for_candidate(
                 })
 
     category = str(candidate.get("category") or "funny_dialogue")
-    webcam_present = webcam_status == "present" and cam1_crop is not None
+    webcam_present = aspect == "9:16" and webcam_status == "present" and cam1_crop is not None
     layout = _choose_professional_layout(aspect, webcam_present, category)
 
     # Framing regions (always valid for both freeform and named studio layouts)
@@ -325,14 +322,15 @@ def _build_clipmaster_plan_for_candidate(
     caption_style = {
         "preset": sub_preset,
         "scale": 1.15 if aspect == "9:16" else (1.05 if aspect == "1:1" else 0.96),
-        "bottom": 0.27 if aspect == "9:16" else (0.14 if aspect == "1:1" else 0.12),
+        "bottom": 0.27 if aspect == "9:16" else 0.24,
         "highlight": None,
     }
 
+    enable_dynamic_framing = enable_dynamic_framing and category not in ("story", "sad", "heartfelt", "dialogue")
     dynamic_framing = {
         "enable_dynamic_pan": bool(enable_dynamic_framing and aspect == "9:16" and not webcam_present),
         "enable_dynamic_composition": bool(enable_dynamic_framing and aspect == "9:16" and not webcam_present),
-        "add_zoom": bool(category in ("emotional_reaction", "unexpected", "game_clutch") and not webcam_present),
+        "add_zoom": False,
         "game_zoom": 1.08 if (aspect == "9:16" and not webcam_present) else 1.0,
     }
 
@@ -430,7 +428,7 @@ def _pipeline(
     enable_sfx: bool = True,
     enable_brand: bool = True,
     enable_motion: bool = False,
-    enable_dynamic_framing: bool = True,
+    enable_dynamic_framing: bool = False,
     auto_render: bool = True,
     max_qc_iterations: int = 2,
     progress_cb: Callable[[str, float, str], None] | None = None,
@@ -789,6 +787,8 @@ def _pipeline(
             clip_id = target
             current = store.get_clip(clip_id)
             require(current and current["project_id"] == project_id, "missing_target")
+            from ..core.fragments import capture
+            capture(current, video_path, window_origin=offset if stream else None, cancel=cancel_event)
             ver = editing.version(current)
             if webcam_status == "present" and cam1_crop and ver==1:
                 res_cam = editing.operate(

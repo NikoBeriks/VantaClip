@@ -69,6 +69,9 @@ class Word(Span):
 
 
 class Layer(Span):
+    nick: Text | None = None
+    opacity: Unit = 1
+    z_index: Annotated[int, Field(ge=-1000, le=1000)] = 20
     kind: Literal["banner", "sticker"]
     preset: Key
     animation: Key

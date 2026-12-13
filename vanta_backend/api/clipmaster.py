@@ -134,7 +134,7 @@ class AutoStreamRequest(Model):
     enable_sfx: bool = True
     enable_brand: bool = True
     enable_motion: bool = False
-    enable_dynamic_framing: bool = True
+    enable_dynamic_framing: bool = False
     auto_render: bool = True
     max_qc_iterations: Annotated[int, Field(ge=0, le=2)] = 2
 

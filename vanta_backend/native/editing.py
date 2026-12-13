@@ -148,7 +148,7 @@ def validate(plan, source_duration):
         if layer["kind"] == "banner":
             require(not p["rotate_banners"], "choose_rotation_or_manual_banners")
             require(layer["preset"] in BANNER_PRESETS and layer["animation"] in ANIMATIONS, "unknown_banner")
-            require(handles.get(HANDLES.get(BANNER_PRESETS[layer["preset"]]["platform"]), "").strip(), "missing_handle")
+            require(layer.get("nick") or handles.get(HANDLES.get(BANNER_PRESETS[layer["preset"]]["platform"]), "").strip(), "missing_handle")
         else:
             require((layer["preset"] in STICKER_BY_ID or layer["preset"] in saved_assets())
                     and layer["animation"] in {m["id"] for m in MOTION_EFFECTS},
@@ -220,10 +220,10 @@ def project_to_studio(plan):
             banners.append({
                 "preset": layer["preset"],
                 "platform": platform,
-                "nick": handles.get(HANDLES.get(platform, ""), ""),
+                "nick": layer.get("nick") or handles.get(HANDLES.get(platform, ""), ""),
                 "x": layer["x"],
                 "y": layer["y"],
-                "scale": layer["scale"],
+                "scale": layer["scale"], "opacity": layer.get("opacity",1), "z_index": layer.get("z_index",20),
                 "animation": layer["animation"],
                 "timing_mode": "custom",
                 "start_sec": layer["start"],
@@ -234,7 +234,7 @@ def project_to_studio(plan):
                 "sticker_id": layer["preset"],
                 "x": layer["x"],
                 "y": layer["y"],
-                "scale": layer["scale"],
+                "scale": layer["scale"], "opacity": layer.get("opacity",1), "z_index": layer.get("z_index",20),
                 "effect": layer["animation"],
                 "delay": layer["start"],
                 "duration": length,
@@ -340,7 +340,7 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
             if not preset_id or preset_id not in BANNER_PRESETS:
                 continue
             plat = BANNER_PRESETS[preset_id]["platform"]
-            eff_nick = str(b.get("nick") or handles.get(HANDLES.get(plat, ""), "") or "").strip()
+            eff_nick = str(b.get("custom_text") or b.get("nick") or handles.get(HANDLES.get(plat, ""), "") or "").strip()
             if not eff_nick:
                 warnings.append(f"Баннер {preset_id} пропущен: не указан ник {plat}")
                 continue
@@ -351,9 +351,14 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
             anim = str(b.get("animation", "fade_in"))
             if anim not in ANIMATIONS:
                 anim = "fade_in"
-            if b.get("visible", True) is not False and handles.get(HANDLES.get(plat, ""), "").strip():
+            if b.get("timing_mode", "full") == "full":
+                s0, s1 = 0., total_dur
+            elif b.get("timing_mode") == "end_only":
+                s0, s1 = max(0., total_dur - b["duration_sec"]), total_dur
+            if b.get("visible", True) is not False:
                 new_layers.append(dict(
-                    kind="banner", preset=preset_id, animation=anim,
+                    kind="banner", preset=preset_id, animation=anim, nick=eff_nick,
+                    opacity=b.get("opacity",1), z_index=b.get("z_index",20),
                     start=round(s0, 4), end=round(s1, 4),
                     x=max(0.0, min(1.0, float(b.get("x", 0.5)))),
                     y=max(0.0, min(1.0, float(b.get("y", 0.2)))),
@@ -390,6 +395,7 @@ def merge_studio_edits(existing_clip, start_time, end_time, aspect, layout, stud
             if st.get("visible", True) is not False:
                 new_layers.append(dict(
                     kind="sticker", preset=sid, animation=eff,
+                    opacity=st.get("opacity",1), z_index=st.get("z_index",25),
                     start=round(s0, 4), end=round(s1, 4),
                     x=max(0.0, min(1.0, float(st.get("x", 0.5)))),
                     y=max(0.0, min(1.0, float(st.get("y", 0.2)))),
@@ -525,11 +531,11 @@ def render_args(p, transcript):
     banners, stickers = [], []
     for layer in p["layers"]:
         opts = {k: layer[k] for k in ("x", "y", "scale")}
-        opts["exact_interval"] = True
+        opts.update(exact_interval=True, opacity=layer.get("opacity",1), z_index=layer.get("z_index",20))
         length = layer["end"] - layer["start"]
         if layer["kind"] == "banner":
             platform = BANNER_PRESETS[layer["preset"]]["platform"]
-            banners.append(dict(**opts, preset=layer["preset"], nick=handles[HANDLES[platform]],
+            banners.append(dict(**opts, preset=layer["preset"], nick=layer.get("nick") or handles[HANDLES[platform]],
                 timing_mode="custom", start_sec=layer["start"], duration_sec=length, animation=layer["animation"]))
         else:
             if layer["preset"] not in STICKER_BY_ID:

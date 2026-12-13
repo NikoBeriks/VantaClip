@@ -41,6 +41,10 @@ def stamp(path):
 
 def category(project, path, source_dir):
     rel = path.relative_to(source_dir).as_posix() if path.is_relative_to(source_dir) else ""
+    if re.fullmatch(r"editable/[a-f0-9]{12}_\d+_\d+\.mp4", rel):
+        return "editable"
+    if re.fullmatch(r"editable/[a-f0-9]{12}_base\.mp4", rel):
+        return "result"
     if rel == "source.mp4" and project["platform"] in ("twitch", "youtube", "kick", "web") \
             and project["source_url"].startswith(("https://", "http://")) and Path(project["video_path"] or "") == path:
         return "source"
@@ -120,16 +124,19 @@ def scan(db, project, action=None):
         ensure(not busy, "Сначала завершите или отмените задания проекта")
         ensure(not archived or action != "finish", "Проект уже в архиве")
     protected = references(db, pid) if action else set()
-    total = unused = 0
+    total = unused = editable = 0
     chosen, kept = [], []
     for folder in roots:
         for path in files(folder):
             kind = category(project, path, root)
             info = stamp(path)
             total += info[2]
+            if kind == "editable":
+                editable += info[2]
             if kind in ("temporary", "cache") and not busy:
                 unused += info[2]
-            remove = action == "delete" or kind in ("temporary", "cache") or (
+            remove = action == "delete" or (action == "discard_sources" and kind == "editable") or (
+                action in ("clean","finish") and kind in ("temporary", "cache")) or (
                 action == "finish" and kind in ("source", "audio"))
             if not action or not remove:
                 continue
@@ -143,7 +150,7 @@ def scan(db, project, action=None):
     ready = [c for c in clips if c["export_path"]]
     state = "busy" if busy else "archive" if archived else "completed" if ready else "active"
     return dict(id=pid, title=project["title"], updated_at=project["updated_at"], duration=project["duration"],
-                count=len(ready), drafts=len(clips)-len(ready), size=total, unused=unused, state=state,
+                count=len(ready), drafts=len(clips)-len(ready), size=total, editable=editable, unused=unused, state=state,
                 archived=archived, thumb=next((c["id"] for c in ready if c["thumbnail_path"]), None),
                 restorable=bool(re.fullmatch(r"https://(?:www\.)?twitch\.tv/videos/\d{1,20}", project["source_url"] or "")
                                 and not project["video_path"]), files=chosen, preserved=kept)
@@ -224,7 +231,7 @@ def apply(store, ids, action, token):
         recover(db)
         manifest = plan(db, ids, action)
         ensure(token == manifest["token"], "Состав изменился. Повторите просмотр.")
-        if action == "finish":
+        if action in ("finish", "discard_sources"):
             from .resources import guard
             try:
                 guard(min_ram_gb=0.5)
@@ -238,6 +245,15 @@ def apply(store, ids, action, token):
         try:
             db.execute("BEGIN IMMEDIATE")
             ensure(plan(db, ids, action)["token"] == token, "Состав изменился")
+            # Freeze manifest before creating legacy fragments. These files are never staged.
+            if action == "finish":
+                from .fragments import capture
+                for pid in ids:
+                    project = store.get_project(pid)
+                    if project.get("video_path"):
+                        for clip in store.list_clips(pid):
+                            if clip["timeline"].get("base_kind") != "baked":
+                                capture(clip, project["video_path"])
             media.inside(STAGE / op, DATA_DIR).mkdir(parents=True, exist_ok=False)
             for src, temp, expected in entries(op, manifest):
                 ensure(stamp(src) == expected, "Изменился файл")
