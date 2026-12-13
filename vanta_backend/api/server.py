@@ -893,8 +893,44 @@ def reanalyze_project_ep(project_id: str, req: AnalyzeRequest | None = None) -> 
 
 
 @app.get("/api/clips")
-def list_all_clips_ep() -> dict[str, Any]:
-    return {"clips": store.list_all_clips(limit=-1)}
+def list_all_clips_ep(compact: bool=False) -> dict[str, Any]:
+    if not compact:
+        return {"clips": store.list_all_clips(limit=-1)}
+    from ..core.jobs import _connect
+    with _connect(store.db_path) as db:
+        rows = db.execute("""SELECT c.id,c.project_id,c.title,c.description,c.start_time,c.end_time,
+                c.score,c.reasons_json,c.aspect,c.layout,c.export_path,c.thumbnail_path,c.created_at,
+                p.title AS project_title,p.video_path,
+                json_extract(c.timeline_json,'$.author','$.moment_category','$.category','$.review_required',
+                    '$.native_version','$.export_version','$.base_kind','$.native_plan.segments') AS info,
+                (SELECT status FROM jobs WHERE project_id=c.project_id ORDER BY created_at DESC LIMIT 1) AS job
+                FROM clips c JOIN projects p ON p.id=c.project_id ORDER BY c.created_at DESC""")
+        clips = []
+        for row in rows:
+            c = dict(row)
+            c["reasons"] = json.loads(c.pop("reasons_json") or "[]")
+            author,category,legacy,review,version,exported,kind,segments = json.loads(c.pop("info"))
+            video,job = c.pop("video_path"),c.pop("job")
+            status = None
+            if not c["export_path"]:
+                if job in ("queued","running","cancelling"):
+                    status = "Обрабатывается"
+                elif job=="failed":
+                    status = "Ошибка"
+                elif not video:
+                    from ..core.fragments import folder
+                    try:
+                        if not any(folder(c).glob(c["id"]+"_*.mp4")):
+                            status = "Исходник недоступен"
+                    except (OSError,Fault):
+                        status = "Исходник недоступен"
+            elif not Path(c["export_path"]).is_file():
+                status = "MP4 недоступен"
+            c["timeline"] = dict(author=author,moment_category=category or legacy,studio_status=status,
+                                 native_plan=dict(segments=segments),review_required=review,native_version=version,
+                                 export_version=exported,editor_document=bool(kind))
+            clips.append(c)
+    return {"clips":clips}
 
 
 @app.delete("/api/clips/{clip_id}")

@@ -94,7 +94,7 @@ export const api = {
     req<any>(`/api/projects/${id}/batch-render`, { method: 'POST', body: JSON.stringify(body) }),
 
   // Clips & Moment Intelligence Feedback
-  allClips: () => req<any>('/api/clips'),
+  allClips: () => req<any>('/api/clips?compact=true'),
   deleteClip: (id: string) => req<any>(`/api/clips/${id}`, { method: 'DELETE' }),
   rateClip: (id: string, rating: 1 | -1, project_id?: string | null, features?: Record<string, number>) =>
     req<any>(`/api/clips/${id}/feedback`, {
