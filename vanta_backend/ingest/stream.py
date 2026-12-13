@@ -720,6 +720,7 @@ class Stream:
         for name,value in (("transcript",transcript),("timeline_events",events)):
             atomic(media.local(proj_dir/(name+".json")),json.dumps(value,ensure_ascii=False).encode())
         moments.sort(key=lambda c:-float(c["score"]))
+        self.analysis_events = events
         return transcript,moments
 
 

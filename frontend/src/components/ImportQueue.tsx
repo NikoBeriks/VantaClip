@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
+import { categories } from './MomentFeedback'
 import { api } from '../api'
 import { JobItem } from '../types'
 
@@ -36,7 +37,8 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   const [game,setGame] = useState(prefs.game)
   const [aspect,setAspect] = useState(prefs.aspect)
   const [max,setMax] = useState(prefs.max)
-  const [options,setOptions] = useState({...defaults.options,...prefs.options,consent_cloud_text:false,consent_cloud_media:false})
+  const [options,setOptions] = useState({...defaults.options,...prefs.options,include_audio:false,consent_cloud_text:false,consent_cloud_media:false})
+  const [wanted,setWanted]=useState<string[]>([])
   const [meta,setMeta]=useState<any>()
   const [nick,setNick]=useState('')
   useEffect(()=>{
@@ -51,7 +53,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
   },[])
   const vod=/^https:\/\/(?:www\.)?twitch\.tv\/videos\/(\d{1,20})(?:[?#].*)?$/.exec(source.trim())?.[1]
   useEffect(()=>{
-    const {consent_cloud_text,consent_cloud_media,...saved}=options
+    const {include_audio,consent_cloud_text,consent_cloud_media,...saved}=options
     if(!touched.current)return
     const body=JSON.stringify({smart,aspect,max,game,options:saved})
     try{localStorage.setItem('vanta.create',body)}catch{}
@@ -91,6 +93,11 @@ export function ImportQueue({onSelectProject,watch}:Props) {
     void poll()
     return ()=>{closed=true; clearTimeout(timer)}
   },[])
+  const consent = {
+    categories:wanted,
+    consent_cloud_media:options.consent_cloud_media && options.consent_cloud_text,
+    include_audio:options.include_audio && options.consent_cloud_media && options.consent_cloud_text
+  }
   const submit = async () => {
     if(!inputs.length || busy) return
     setBusy(true);setError('')
@@ -103,7 +110,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
         for(const src of inputs){
           await api.clipmasterAuto({source_url:src,mode:smart?'smart':'full',aspect,max_clips:max,...options,
             author_login:vod&&src===source.trim()?(nick.trim()||undefined):undefined,
-            consent_cloud_media:options.consent_cloud_media && options.consent_cloud_text})
+            ...consent})
           remaining.shift()
         }
       }
@@ -114,7 +121,9 @@ export function ImportQueue({onSelectProject,watch}:Props) {
     setError('');fn(id).then(refresh).catch(e=>setError(e.message))
   }
   const toggle = (key:keyof typeof options, label:string) => <label>
-    <input type="checkbox" checked={options[key]} onChange={e=>setOptions({...options,[key]:e.target.checked})}/> {label}
+    <input type="checkbox" checked={options[key]} onChange={e=>setOptions({...options,[key]:e.target.checked,
+      ...(!e.target.checked && key==='consent_cloud_text'?{consent_cloud_media:false,include_audio:false}:{}),
+      ...(!e.target.checked && key==='consent_cloud_media'?{include_audio:false}:{})})}/> {label}
   </label>
   const active = (j:JobItem)=>['running','queued','paused','interrupted'].includes(j.status)
   const ordered = [...jobs.filter(active),...jobs.filter(j=>!active(j))]
@@ -156,10 +165,14 @@ export function ImportQueue({onSelectProject,watch}:Props) {
         </button>
       </div>
       <button type="button" onClick={()=>{setClassic(false);setSmart(true);setGame('auto');setMax(3);setAspect('9:16')
-        setOptions({...defaults.options,consent_cloud_media:false,consent_cloud_text:false})}}>Вернуть рекомендуемые настройки</button>
+        setWanted([]);setOptions({...defaults.options,include_audio:false,consent_cloud_media:false,consent_cloud_text:false})}}>Вернуть рекомендуемые настройки</button>
       <details>
         <summary>Расширенные настройки и пакетный импорт</summary>
         <div className="row">
+          {!classic&&<details><summary>Категории моментов · {wanted.length||'Все'}</summary>
+            {Object.entries(categories).map(([id,title])=><label key={id}><input type="checkbox" checked={wanted.includes(id)}
+              onChange={e=>setWanted(e.target.checked?[...wanted,id]:wanted.filter(x=>x!==id))}/> {title}</label>)}
+          </details>}
           {toggle('auto_render','Монтаж и проверка качества')}
           <label><input type="checkbox" checked={classic} onChange={e=>setClassic(e.target.checked)}/> Классическая обработка</label>
           {classic?<label>Игра <input value={game} onChange={e=>setGame(e.target.value)}/></label>:<>
@@ -169,6 +182,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
             {toggle('enable_dynamic_framing','Динамическое кадрирование')}{toggle('enable_brand','Автоматически добавлять Twitch-баннер')}
             {toggle('consent_cloud_text','Разрешаю передачу текста выбранной модели Free Only')}
             {options.consent_cloud_text && toggle('consent_cloud_media','Разрешаю передать также кадры')}
+            {options.consent_cloud_text && options.consent_cloud_media && toggle('include_audio','Разрешаю до двух аудиофрагментов по 12 с из полной записи')}
           </>}
         </div>
         <textarea rows={3} value={batch} placeholder="Дополнительные ссылки или пути, по одному в строке"
@@ -214,7 +228,7 @@ export function ImportQueue({onSelectProject,watch}:Props) {
               setError('')
               api.clipmasterAuto({
                 source_url: j.source, mode: 'full', aspect, max_clips: max,
-                ...options, consent_cloud_media: options.consent_cloud_media && options.consent_cloud_text
+                ...options, ...consent
               }).then(refresh).catch(e=>setError(e.message))
             }}>Скачать полностью (Full Download)</button>}
           {active(j) && <button onClick={()=>control(api.cancelJob,j.id)}>Отменить</button>}

@@ -468,10 +468,10 @@ class JobStore:
         clip_id: str,
         rating: int,
         project_id: str | None = None,
-        features: dict[str, float] | None = None,
+        features: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Persist streamer Like (+1) or Dislike (-1) feedback for preference learning."""
-        r_val = 1 if int(rating) >= 0 else -1
+        """Upsert a legacy vote or a versioned rating in the same local history."""
+        r_val = int(rating) if isinstance((features or {}).get("v2"), dict) else (1 if int(rating) >= 0 else -1)
         fid = f"fb_{clip_id}"
         now = time.time()
         with _DB_LOCK, _connect(self.db_path) as conn:
@@ -492,16 +492,22 @@ class JobStore:
                 out.append(d)
             return out
 
+    def reset_clip_feedback(self):
+        with _DB_LOCK, _connect(self.db_path) as conn:
+            return conn.execute("DELETE FROM clip_feedback").rowcount
+
     def get_preference_weights(self) -> dict[str, float]:
         """Compute normalized streamer preference weights from Like/Dislike history."""
         rows = self.list_clip_feedback(limit=200)
-        if not rows:
+        if sum("v2" not in row["features"] for row in rows) < 2:
             return {}
         sums: dict[str, float] = {}
         counts: dict[str, int] = {}
         for row in rows:
             sign = 1.0 if int(row.get("rating", 1)) > 0 else -1.0
             feats = row.get("features") or {}
+            if "v2" in feats:
+                continue
             for k, v in feats.items():
                 try:
                     fv = float(v)

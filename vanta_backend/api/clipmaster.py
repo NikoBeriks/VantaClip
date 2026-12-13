@@ -131,6 +131,9 @@ class AutoStreamRequest(Model):
     max_candidates: Annotated[int, Field(ge=3, le=16)] = 10
     consent_cloud_text: bool = False
     consent_cloud_media: bool = False
+    include_audio: bool = False
+    categories: list[Literal["funny", "story", "emotional", "sad", "dialogue", "epic",
+                             "heartfelt", "unexpected", "insight"]] = Field(default_factory=list, max_length=9)
     enable_captions: bool = True
     enable_sfx: bool = True
     enable_brand: bool = True
@@ -226,7 +229,12 @@ def schedule_auto(svc, job_id):
             check_cancelled(cancel_ev)
             cp["clipmaster_result"] = result
             count = len(result["clips"])
-            message = ("Готово" if body.auto_render else "Планы созданы") + f" · {count} · {result['ai_mode']}"
+            review = result.get("needs_review", 0)
+            message = ("Готово" if body.auto_render else "Планы созданы") + f" · {count-review} · {result['ai_mode']}"
+            if review:
+                message += f" · Требуют проверки {review}"
+            if not count and result.get("empty_reason"):
+                message += " · " + result["empty_reason"]
             if result["errors"]:
                 message += " · " + ", ".join(result["errors"])
             store.update_job(job_id,status="completed",stage="done",progress=1,message=message,checkpoint=cp)

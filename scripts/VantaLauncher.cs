@@ -7,12 +7,12 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("VANTA Clips")]
-[assembly: AssemblyDescription("VANTA Clips 1.4.0-rc.3-dev — Obsidian AI Studio, ClipMaster & Native MCP")]
+[assembly: AssemblyDescription("VANTA Clips 2.0.0-test.1 — Obsidian AI Studio, ClipMaster & Native MCP")]
 [assembly: AssemblyCompany("VANTA Personal Studio")]
 [assembly: AssemblyProduct("VANTA Clips")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
-[assembly: AssemblyInformationalVersion("1.4.0-rc.3-dev")]
+[assembly: AssemblyVersion("2.0.0.1")]
+[assembly: AssemblyFileVersion("2.0.0.1")]
+[assembly: AssemblyInformationalVersion("2.0.0-test.1")]
 
 namespace VantaClipsLauncher
 {
@@ -179,7 +179,7 @@ namespace VantaClipsLauncher
                 }
                 else
                 {
-                    dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips", "data");
+                    dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST", "data");
                 }
             }
             Directory.CreateDirectory(dataDir);

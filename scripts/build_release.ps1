@@ -1,9 +1,9 @@
-# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 1.4.0-rc.3-dev
+# Build Windows x64 Native Desktop EXE, GUI Installer (Setup.exe), and Portable ZIP for VANTA Clips 2.0.0-test.1
 param([switch]$WithRustWorker = $true)
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$DistRoot = Join-Path $Root "dist\1.4.0-rc.3-dev"
+$DistRoot = Join-Path $Root "dist\2.0.0-test.1"
 if (Test-Path -LiteralPath $DistRoot) { throw "Use a fresh build workspace to preserve earlier artifacts." }
 $PortableDir = Join-Path $DistRoot "VANTA-Clips-Portable-win64"
 $ZipPath = Join-Path $DistRoot "VANTA-Clips-Portable-win64.zip"
@@ -47,7 +47,7 @@ if ($WithRustWorker) {
 # Portable marker so Portable build keeps vanta_data next to VANTA-Clips.exe
 Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding ASCII
 
-$Version = "1.4.0-rc.3-dev"
+$Version = "2.0.0-test.1"
 if (!(Get-ChildItem "$FeDist\assets\*.js" | Select-String -SimpleMatch $Version -Quiet)) { throw "Rebuild frontend for $Version" }
 if (!(Select-String -Path "$Root\vanta_backend\config.py" -SimpleMatch "APP_VERSION = ""$Version""" -Quiet)) { throw "Wrong backend version" }
 $Manifest = Join-Path $PortableDir "runtime.sha256"

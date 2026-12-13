@@ -247,7 +247,7 @@ export function VisualStudioLibrary({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
         <div>
           <div style={{ fontWeight: 700, fontSize: 15, color: 'var(--platinum)' }}>
-            VANTA Visual Studio 1.4.0-rc.3-dev
+            VANTA Visual Studio 2.0.0-test.1
           </div>
           <div style={{ fontSize: 12, color: 'var(--muted)' }}>
             Макеты, Smart Captions, Баннеры с ником и Motion Studio — единая модель для предпросмотра и экспорта

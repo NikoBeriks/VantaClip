@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { categories, MomentFeedback, Preferences, useFeedback } from './MomentFeedback'
 import { api } from '../api'
 import { MomentItem, ProjectItem } from '../types'
 
@@ -9,6 +10,9 @@ interface Props {
 }
 
 const BREAKDOWN_LABELS: Record<string, string> = {
+  meaning: 'Смысл', humor: 'Юмор', emotion: 'Эмоции', integrity: 'Целостность', surprise: 'Неожиданность',
+  originality: 'Оригинальность', standalone: 'Понятность', retention: 'Удержание', reaction: 'Реакция',
+  visual: 'Изображение', opening: 'Начало', climax: 'Кульминация', ending: 'Финал', editability: 'Монтаж',
   dialogue_context: 'Диалог',
   humor_sarcasm: 'Юмор / Сарказм',
   emotion_reaction: 'Эмоции',
@@ -35,6 +39,9 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
   const [batchAspect, setBatchAspect] = useState('9:16')
   const [batchMsg, setBatchMsg] = useState('')
   const [cmConsentCloud, setCmConsentCloud] = useState(false)
+  const history = useFeedback()
+  const [category, setCategory] = useState('')
+  const [audio, setAudio] = useState(false)
   const [momentRatings, setMomentRatings] = useState<Record<number, 1 | -1>>({})
   const [busy, setBusy] = useState(false)
 
@@ -54,6 +61,9 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
   }
 
   useEffect(() => {
+    setSearchHits(null)
+    setMomentRatings({})
+    setDetail(null)
     if (projectId) loadDetail(projectId)
   }, [projectId])
 
@@ -89,6 +99,8 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
         project_id: projectId,
         aspect: (batchAspect as '9:16' | '16:9' | '1:1') || '9:16',
         max_clips: 3,
+        categories: category ? [category] : [],
+        include_audio: audio && cmConsentCloud,
         consent_cloud_text: cmConsentCloud,
         consent_cloud_media: cmConsentCloud,
         enable_captions: true,
@@ -104,7 +116,8 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
     }
   }
 
-  const moments: MomentItem[] = searchHits ?? detail?.project?.moments ?? []
+  const all: MomentItem[] = searchHits ?? detail?.project?.moments ?? []
+  const moments = category ? all.filter(m => m.categories?.includes(category)) : all
   const heatmap: any[] = detail?.heatmap || []
 
   const toggleSelect = (i: number) => {
@@ -158,11 +171,18 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
           </button>
           <label className="row" style={{ gap: 5, fontSize: 12, color: 'var(--muted)' }} title="Разрешить отправку транскрипта и кадров в Gemini/OpenRouter (Free Only)">
             <input type="checkbox" checked={cmConsentCloud} onChange={(e) => setCmConsentCloud(e.target.checked)} />
-            Облако (Free Only)
+            Текст и кадры (Free Only)
           </label>
+          {cmConsentCloud && <label><input type="checkbox" checked={audio} onChange={e => setAudio(e.target.checked)} />
+            Разрешаю до двух аудиофрагментов по 12 с из полной записи</label>}
         </div>
 
         <div className="row">
+          <select aria-label="Категория для списка и запуска ClipMaster" value={category}
+            onChange={e => { setCategory(e.target.value); setSelectedIdx([]); setMomentRatings({}) }}>
+            <option value="">Авто · все категории</option>
+            {Object.entries(categories).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+          </select>
           <input
             placeholder="Найти момент: юмор, сарказм, крипер, клатч..."
             value={query}
@@ -176,13 +196,14 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
             Найти
           </button>
           {searchHits && (
-            <button className="secondary" onClick={() => setSearchHits(null)}>
+            <button className="secondary" onClick={() => { setSearchHits(null); setSelectedIdx([]) }}>
               Сброс
             </button>
           )}
         </div>
       </div>
 
+      <Preferences history={history} />
       {heatmap.length > 0 && (
         <div className="card">
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
@@ -228,7 +249,7 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
         )}
 
         {moments.map((m, i) => (
-          <div key={i} className="sub-card">
+          <div key={m.start + "-" + m.end} className="sub-card">
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
                 <input
@@ -247,6 +268,11 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
               </div>
             </div>
 
+            {m.categories && <div className="row" style={{ flexWrap: 'wrap', marginTop: 8 }}>
+              {m.categories.map((k, j) => <span className={j ? 'badge' : 'badge warn'} key={k}>{categories[k] || k}</span>)}
+              {m.confidence && <span className="mono">Уверенность · {{ low: 'низкая', medium: 'средняя', high: 'высокая' }[m.confidence]}</span>}
+            </div>}
+            {m.director && <p>Монтаж · {m.director.reason}</p>}
             {m.explanation && (
               <p style={{ color: 'var(--gold)', margin: '8px 0 4px', fontSize: 13 }}>
                 ✦ {m.explanation}
@@ -254,6 +280,22 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
             )}
             <p style={{ color: 'var(--muted)', margin: '4px 0 8px', lineHeight: 1.45 }}>{m.text}</p>
 
+            {m.axes && <details>
+              <summary style={{ cursor: 'pointer' }}>События и обоснование отбора</summary>
+              {m.evidence?.map(e => <p key={e.id} style={{ overflowWrap: 'anywhere' }}>
+                <span className="mono">{fmtSec(e.start)}–{fmtSec(e.end)} · {e.id} · {e.kind}</span> {e.text}
+              </p>)}
+              <p>Оценки по шкале 0–4. Прочерк означает, что данных недостаточно.</p>
+              <div className="score-grid">
+                {Object.entries(m.axes).map(([k, value]) => <div key={k} className="score-chip">
+                  <span>{BREAKDOWN_LABELS[k] || k}</span>
+                  <strong>{value ?? '—'}</strong>
+                  <small>{m.axis_evidence?.[k]?.join(', ')}</small>
+                </div>)}
+              </div>
+            </details>}
+            {m.categories && projectId && !searchHits && <MomentFeedback history={history} project={projectId}
+              id={'moment_' + projectId + '_' + Math.round(m.start * 1000)} start={Math.round(m.start * 1000)} />}
             {m.score_breakdown && (
               <div className="score-grid">
                 {Object.entries(m.score_breakdown).slice(0, 6).map(([k, v]) => (
@@ -267,12 +309,12 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
 
             <div className="row" style={{ justifyContent: 'space-between', marginTop: 10 }}>
               <div className="row">
-                {(m.reasons || []).map((r, ri) => (
+                {!m.axes && (m.reasons || []).map((r, ri) => (
                   <span key={ri} className="badge warn">{r}</span>
                 ))}
               </div>
               <div className="row" style={{ gap: 6 }}>
-                <button
+                {!m.axes && <><button
                   className={momentRatings[i] === 1 ? 'primary' : 'secondary'}
                   style={{ padding: '6px 10px' }}
                   title="Нравится момент (обучить VANTA)"
@@ -295,7 +337,7 @@ export function AnalyzerMoments({ projectId, onSelectProject, onOpenInStudio }: 
                   }}
                 >
                   👎
-                </button>
+                </button></>}
                 <button className="primary" onClick={() => onOpenInStudio(m)}>
                   Открыть в редакторе
                 </button>

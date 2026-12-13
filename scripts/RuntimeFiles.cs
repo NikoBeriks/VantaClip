@@ -7,7 +7,7 @@ using System.Security.Cryptography;
 
 internal static class RuntimeFiles
 {
-    internal const string Version = "1.4.0-rc.3-dev";
+    internal const string Version = "2.0.0-test.1";
     internal static string Check(string root)
     {
         return "-I \"" + Path.Combine(root, "runtime_guard.py") + "\" --check";

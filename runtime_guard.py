@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "1.4.0-rc.3-dev"
+VERSION = "2.0.0-test.1"
 
 
 def acquire():

@@ -52,6 +52,13 @@ export interface EditPlan {
 }
 
 export interface MomentItem {
+  categories?: string[]
+  confidence?: 'low' | 'medium' | 'high'
+  director?: { reason: string }
+  axes?: Record<string, number | null>
+  axis_evidence?: Record<string, string[]>
+  evidence?: { id: string; start: number; end: number; kind: string; text: string }[]
+  beats?: Record<string, string>
   start: number
   end: number
   score: number

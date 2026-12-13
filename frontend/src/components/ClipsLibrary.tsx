@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useFeedback, MomentFeedback, Preferences, categories as filters } from './MomentFeedback'
 import { ClipPlayer } from './ClipPlayer'
 import { api, clipUrl } from '../api'
 import { ClipItem } from '../types'
@@ -16,6 +17,7 @@ const duration=(c:ClipItem):number=>c.timeline?.native_plan?.segments?.reduce((t
 
 export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props) {
   const [missing,setMissing]=useState<Record<string,boolean>>({})
+  const history = useFeedback()
   const [clips, setClips] = useState<ClipItem[]>([])
   const [activePreview, setActivePreview] = useState<ClipItem | null>(null)
   const [qcMap, setQcMap] = useState<Record<string, any>>({})
@@ -26,7 +28,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
   const [aspect, setAspect] = useState('')
   const [order, setOrder] = useState('date')
   const [kind,setKind]=useState('')
-  const visible = clips.filter(c => (!filter || filter === c.project_id) && (!kind||kind===category(c)) && (!aspect || c.aspect === aspect)
+  const visible = clips.filter(c => (!filter || filter === c.project_id) && (!kind||kind===category(c)||c.timeline?.categories?.includes(kind)) && (!aspect || c.aspect === aspect)
     && (c.title + ' ' + c.project_title+' '+(c.timeline?.author?.login||'')).toLowerCase().includes(query.toLowerCase()))
   if (order === 'title') visible.sort((a,b) => a.title.localeCompare(b.title))
   if (order === 'duration') visible.sort((a,b) => duration(b)-duration(a))
@@ -58,6 +60,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
 
   const rate = async (c: ClipItem, val: 1 | -1) => {
     await api.rateClip(c.id, val, c.project_id)
+    await history.reload()
     setRatings((prev) => ({ ...prev, [c.id]: val }))
     setMsg(val > 0 ? 'Лайк сохранён — VANTA учтёт ваши предпочтения в следующих нарезках.' : 'Дизлайк сохранён — похожие моменты будут понижаться в рейтинге.')
   }
@@ -76,7 +79,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
         {filter && <button onClick={clearFilter}>Все проекты</button>}
         <input aria-label="Поиск" placeholder="Клип или проект" value={query} onChange={e => setQuery(e.target.value)}/>
         <select aria-label="Категория" value={kind} onChange={e=>setKind(e.target.value)}>
-          <option value="">Все моменты</option>{Array.from(new Set(clips.map(category).filter(Boolean))).map(k=>
+          <option value="">Все моменты</option>{Array.from(new Set([...Object.keys(filters),...clips.map(category).filter(Boolean)])).map(k=>
             <option key={k} value={k}>{categories[k]||k}</option>)}</select>
         <select aria-label="Формат" value={aspect} onChange={e => setAspect(e.target.value)}>
           <option value="">Все форматы</option>{['9:16','16:9','1:1','4:5'].map(x => <option key={x}>{x}</option>)}
@@ -85,6 +88,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
           <option value="date">Сначала новые</option><option value="title">По названию</option><option value="duration">По длительности</option>
         </select>
       </div>
+      <Preferences history={history}/>
       {msg && <div className="badge">{msg}</div>}
 
       {activePreview?.export_path && (
@@ -143,6 +147,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                   {c.timeline?.author?.login||c.project_title||'Автор не указан'} · {c.aspect} · {duration(c).toFixed(1)} с
                 </div>
                 <small>{categories[category(c)]||category(c)||'Момент'} · {status|| (stale?'Есть правки после экспорта':qc?.ok===false||c.timeline?.review_required?'Требуется просмотр':c.export_path?'Готово':'План')}</small>
+                <MomentFeedback history={history} id={c.id} project={c.project_id} />
                 {qc && (
                   <div className={`badge ${qc.ok ? 'ok' : ''}`}>
                     {qc.ok ? `QC OK · ${qc.mean_volume_db} dB` : `QC: ${(qc.issues || []).join(', ')}`}
@@ -158,7 +163,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                     Редактор
                   </button>
                   {c.export_path&&<button onClick={() => stale?onOpenClipInEditor(c):action(c.id,'export')}>{stale?'Экспорт правок…':'Экспорт'}</button>}
-                  <button
+                  {!history.profile.ratings[c.id] && <><button
                     className={`btn ${ratings[c.id] === 1 ? 'primary' : ''}`}
                     style={{ fontSize: 11, padding: '6px 9px' }}
                     title="Нравится этот клип"
@@ -173,7 +178,7 @@ export function ClipsLibrary({ filter, clearFilter, onOpenClipInEditor }: Props)
                     onClick={() => rate(c, -1)}
                   >
                     👎
-                  </button>
+                  </button></>}
                 </div>
                 <details><summary>Подробнее и другие действия</summary>
                   <p>{c.reasons?.join(' · ')} · Оценка {c.score}</p>

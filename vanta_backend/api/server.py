@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..ai.agent import VantaAgent
+from ..ai import moment_semantics as semantics
 from ..ai.analyzer import analyze_moments, search_moments_by_query
 from ..ai.director import build_director_plan
 from ..ai.moment_intelligence import COMPONENT_LICENSES, extract_moment_features
@@ -578,7 +579,12 @@ class AnalyzeRequest(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    rating: int  # +1 (like) | -1 (dislike)
+    rating: int = Field(ge=-1, le=5, strict=True)
+    scale: int | None = None
+    interest: int | None = Field(default=None, ge=1, le=5, strict=True)
+    editing_score: int | None = Field(default=None, ge=1, le=5, strict=True)
+    reasons: list[str] = Field(default_factory=list, max_length=13)
+    start_ms: int | None = Field(default=None, ge=0)
     project_id: str | None = None
     features: dict[str, float] | None = None
 
@@ -909,14 +915,14 @@ def list_all_clips_ep(compact: bool=False) -> dict[str, Any]:
                 c.score,c.reasons_json,c.aspect,c.layout,c.export_path,c.thumbnail_path,c.created_at,
                 p.title AS project_title,p.video_path,
                 json_extract(c.timeline_json,'$.author','$.moment_category','$.category','$.review_required',
-                    '$.native_version','$.export_version','$.base_kind','$.native_plan.segments') AS info,
+                    '$.native_version','$.export_version','$.base_kind','$.native_plan.segments','$.categories','$.axes','$.semantic_qc','$.analysis_version') AS info,
                 (SELECT status FROM jobs WHERE project_id=c.project_id ORDER BY created_at DESC LIMIT 1) AS job
                 FROM clips c JOIN projects p ON p.id=c.project_id ORDER BY c.created_at DESC""")
         clips = []
         for row in rows:
             c = dict(row)
             c["reasons"] = json.loads(c.pop("reasons_json") or "[]")
-            author,category,legacy,review,version,exported,kind,segments = json.loads(c.pop("info"))
+            author,category,legacy,review,version,exported,kind,segments,categories,axes,semantic_qc,analysis_version = json.loads(c.pop("info"))
             video,job = c.pop("video_path"),c.pop("job")
             status = None
             if not c["export_path"]:
@@ -934,6 +940,7 @@ def list_all_clips_ep(compact: bool=False) -> dict[str, Any]:
             elif not Path(c["export_path"]).is_file():
                 status = "MP4 недоступен"
             c["timeline"] = dict(author=author,moment_category=category or legacy,studio_status=status,
+                                 categories=categories or [],axes=axes,semantic_qc=semantic_qc,analysis_version=analysis_version,
                                  native_plan=dict(segments=segments),review_required=review,native_version=version,
                                  export_version=exported,editor_document=bool(kind))
             clips.append(c)
@@ -958,6 +965,35 @@ def delete_clip_ep(clip_id: str) -> dict[str, Any]:
 def clip_feedback_ep(clip_id: str, req: FeedbackRequest) -> dict[str, Any]:
     clip = store.get_clip(clip_id)
     feats = req.features
+    if feats and "v2" in feats:
+        raise HTTPException(422, "Зарезервированный признак")
+    if req.scale == 5:
+        if req.rating < 1 or not set(req.reasons) <= set(semantics.FEEDBACK_REASONS):
+            raise HTTPException(422, "Некорректная оценка")
+        pid = clip["project_id"] if clip else req.project_id
+        project = store.get_project(pid) if pid else None
+        timeline = (clip or {}).get("timeline") or {}
+        start = timeline.get("moment_start_ms",round(clip["start_time"]*1000)) if clip else req.start_ms
+        if not project or (not clip and clip_id != f"moment_{pid}_{start}"):
+            raise HTTPException(404, "Неизвестный источник")
+        moment = next((m for m in project["moments"] if round(m["start"]*1000) == start), None)
+        if not clip and not moment:
+            raise HTTPException(404, "Момент изменился, обновите список")
+        if not clip and req.editing_score is not None:
+            raise HTTPException(422, "Оцените монтаж в библиотеке клипов")
+        duration = (clip["end_time"]-clip["start_time"] if clip else moment["end"]-moment["start"])
+        content = ["category:"+k for k in (moment or timeline).get("categories", []) if k in semantics.CATEGORIES]
+        content.append("duration:"+semantics.duration_band(duration))
+        styles = []
+        plan = ((clip or {}).get("timeline") or {}).get("native_plan")
+        if plan:
+            styles = semantics.edit_features(plan, (moment or timeline).get("director", {}))
+        feats = {"v2": dict(start_ms=start, overall=req.rating, interest=req.interest,
+                            editing_score=req.editing_score, reasons=list(dict.fromkeys(req.reasons)),
+                            content=content, editing=styles)}
+        req.project_id = pid
+    elif req.scale is not None or req.rating not in (-1, 1):
+        raise HTTPException(422, "Укажите scale=5 для пятибалльной оценки")
     if not feats and clip:
         tl = clip.get("timeline") or {}
         feats = tl.get("features") or extract_moment_features(
@@ -970,6 +1006,18 @@ def clip_feedback_ep(clip_id: str, req: FeedbackRequest) -> dict[str, Any]:
         features=feats,
     )
     return {"ok": True, "feedback": saved, "preference_weights": store.get_preference_weights()}
+
+
+@app.get("/api/intelligence/preferences")
+def read_preferences():
+    rows = store.list_clip_feedback()
+    return dict(weights=semantics.preference_profile(rows), reasons=semantics.FEEDBACK_REASONS,
+                ratings={r["clip_id"]: r["features"]["v2"] for r in rows if isinstance(r["features"].get("v2"), dict)})
+
+
+@app.post("/api/intelligence/preferences/reset")
+def reset_preferences():
+    return {"removed": store.reset_clip_feedback()}
 
 
 @app.get("/api/intelligence/status")

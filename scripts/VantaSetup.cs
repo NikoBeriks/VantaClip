@@ -9,12 +9,12 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("VANTA Clips Setup")]
-[assembly: AssemblyDescription("Установщик VANTA Clips 1.4.0-rc.3-dev")]
+[assembly: AssemblyDescription("Установщик VANTA Clips 2.0.0-test.1")]
 [assembly: AssemblyCompany("VANTA Personal Studio")]
-[assembly: AssemblyProduct("VANTA Clips 1.4.0-rc.3-dev")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
-[assembly: AssemblyInformationalVersion("1.4.0-rc.3-dev")]
+[assembly: AssemblyProduct("VANTA Clips 2.0.0-test.1")]
+[assembly: AssemblyVersion("2.0.0.1")]
+[assembly: AssemblyFileVersion("2.0.0.1")]
+[assembly: AssemblyInformationalVersion("2.0.0-test.1")]
 
 namespace VantaClipsSetup
 {
@@ -30,7 +30,7 @@ namespace VantaClipsSetup
 
         public SetupForm()
         {
-            Text = "Установка VANTA Clips 1.4.0-rc.3-dev";
+            Text = "Установка VANTA Clips 2.0.0-test.1";
             Size = new Size(540, 390);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -41,7 +41,7 @@ namespace VantaClipsSetup
 
             var lblTitle = new Label
             {
-                Text = "VANTA CLIPS 1.4.0-rc.3-dev",
+                Text = "VANTA CLIPS 2.0.0-test.1",
                 Font = new Font("Segoe UI", 16, FontStyle.Bold),
                 ForeColor = Color.White,
                 Location = new Point(24, 20),
@@ -58,7 +58,7 @@ namespace VantaClipsSetup
             var lblDir = new Label { Text = "Папка установки:", Location = new Point(24, 112), AutoSize = true };
             txtDir = new TextBox
             {
-                Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips"),
+                Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST"),
                 Location = new Point(24, 136),
                 Size = new Size(400, 26),
                 BackColor = Color.FromArgb(20, 24, 34),
@@ -111,7 +111,7 @@ namespace VantaClipsSetup
             dynamic sc = shell.CreateShortcut(lnkPath);
             sc.TargetPath = targetPath;
             sc.WorkingDirectory = workDir;
-            sc.Description = "VANTA Clips 1.4.0-rc.3-dev — AI Auto-Clipper, ClipMaster & Native MCP";
+            sc.Description = "VANTA Clips 2.0.0-test.1 — AI Auto-Clipper, ClipMaster & Native MCP";
             if (File.Exists(iconPath)) sc.IconLocation = iconPath;
             sc.Save();
         }
@@ -209,6 +209,9 @@ namespace VantaClipsSetup
         public static void PerformInstall(string installDir, bool desktopShortcut, bool startMenuShortcut, bool registerUninstall, Action<int, string> onProgress)
         {
             onProgress(8, "Подготовка каталога установки...");
+            var testDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST");
+            if (!String.Equals(Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar), testDir, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Сборку TEST можно установить только в отдельную папку " + testDir);
             Directory.CreateDirectory(installDir);
 
             installDir = Path.GetFullPath(installDir);
@@ -232,8 +235,8 @@ namespace VantaClipsSetup
                 string exePath = Path.Combine(installDir, "VANTA-Clips.exe");
                 string icoPath = Path.Combine(installDir, "vanta_icon.ico");
                 string uninstallBat = Path.Combine(installDir, "Uninstall-VANTA-Clips.cmd");
-                string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "VANTA Clips.lnk");
-                string smLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "VANTA Clips.lnk");
+                string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "VANTA Clips 2 TEST.lnk");
+                string smLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "VANTA Clips 2 TEST.lnk");
 
                 onProgress(86, "Создание ярлыков Windows...");
                 if (desktopShortcut)
@@ -249,13 +252,13 @@ namespace VantaClipsSetup
                 File.WriteAllText(uninstallBat,
                     "@echo off\r\n" +
                     "chcp 65001 >nul\r\n" +
-                    "echo Removing VANTA Clips 1.4.0-rc.3-dev...\r\n" +
+                    "echo Removing VANTA Clips 2.0.0-test.1...\r\n" +
                     "set \"VANTA_UNINSTALL_ROOT=%~dp0\"\r\n" +
                     "powershell.exe -NoProfile -NonInteractive -Command \"try { $f=[IO.File]::Open((Join-Path $env:VANTA_UNINSTALL_ROOT '.runtime-use'),'OpenOrCreate','ReadWrite','None'); $f.Dispose() } catch { exit 1 }\"\r\n" +
                     "if errorlevel 1 (echo Close VANTA Clips and VANTA MCP first. & exit /b 1)\r\n" +
                     "del /f /q \"" + deskLnk + "\" 2>nul\r\n" +
                     "del /f /q \"" + smLnk + "\" 2>nul\r\n" +
-                    "reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VANTAClips\" /f 2>nul\r\n" +
+                    "reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VANTAClips2Test\" /f 2>nul\r\n" +
                     "rmdir /s /q \"" + Path.Combine(installDir, "vanta_backend") + "\" 2>nul\r\n" +
                     "rmdir /s /q \"" + Path.Combine(installDir, "frontend") + "\" 2>nul\r\n" +
                     "rmdir /s /q \"" + Path.Combine(installDir, ".venv") + "\" 2>nul\r\n" +
@@ -264,16 +267,16 @@ namespace VantaClipsSetup
                     "del /f /q \"" + Path.Combine(installDir, "vanta_mcp.py") + "\" 2>nul\r\n" +
                     "del /f /q \"" + Path.Combine(installDir, "requirements.txt") + "\" 2>nul\r\n" +
                     "del /f /q \"" + Path.Combine(installDir, "vanta_icon.ico") + "\" 2>nul\r\n" +
-                    "echo Done. Your personal data in %LOCALAPPDATA%\\VANTA Clips\\data was preserved.\r\n" +
+                    "echo Done. Your personal data in %LOCALAPPDATA%\\VANTA Clips 2 TEST\\data was preserved.\r\n" +
                     "if /I not \"%~1\"==\"/S\" pause\r\n" +
                     "(goto) 2>nul & del /f /q \"%~f0\" & rmdir \"" + installDir + "\" 2>nul\r\n");
 
                 if (registerUninstall)
                 {
-                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VANTAClips"))
+                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\VANTAClips2Test"))
                     {
-                        key.SetValue("DisplayName", "VANTA Clips 1.4.0-rc.3-dev");
-                        key.SetValue("DisplayVersion", "1.4.0-rc.3-dev");
+                        key.SetValue("DisplayName", "VANTA Clips 2.0.0-test.1");
+                        key.SetValue("DisplayVersion", "2.0.0-test.1");
                         key.SetValue("Publisher", "VANTA Personal Studio");
                         key.SetValue("InstallLocation", installDir);
                         key.SetValue("DisplayIcon", exePath);
@@ -282,7 +285,7 @@ namespace VantaClipsSetup
                         key.SetValue("NoRepair", 1);
                     }
                 }
-                onProgress(100, "Установка VANTA Clips 1.4.0-rc.3-dev успешно завершена!");
+                onProgress(100, "Установка VANTA Clips 2.0.0-test.1 успешно завершена!");
             }
             catch (Exception ex)
             {
@@ -309,7 +312,7 @@ namespace VantaClipsSetup
                 }));
                 if (!silent)
                 {
-                    MessageBox.Show("VANTA Clips 1.4.0-rc.3-dev успешно установлен!", "Установка завершена", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("VANTA Clips 2.0.0-test.1 успешно установлен!", "Установка завершена", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     if (chkLaunch.Checked)
                     {
                         Process.Start(Path.Combine(dir, "VANTA-Clips.exe"));
@@ -321,7 +324,7 @@ namespace VantaClipsSetup
             {
                 if (!silent)
                 {
-                    MessageBox.Show("Ошибка установки:\n" + ex.Message, "VANTA Clips 1.4.0-rc.3-dev Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Ошибка установки:\n" + ex.Message, "VANTA Clips 2.0.0-test.1 Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     btnInstall.Enabled = true;
                 }
             }
@@ -332,7 +335,7 @@ namespace VantaClipsSetup
         {
             if (args.Length > 0 && args[0].Equals("/S", StringComparison.OrdinalIgnoreCase))
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips");
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST");
                 bool shortcuts = true;
                 bool register = true;
                 for (int i = 1; i < args.Length; i++)
