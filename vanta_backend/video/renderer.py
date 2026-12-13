@@ -461,6 +461,10 @@ def render_clip(
         guard(cancel_event)
     direct = bool(source_segments and len(source_segments)==1 and not remove_silence and not cut_ranges)
     offset = source_segments[0]["start"] if direct else 0.
+    # A contiguous original range uses absolute transcript times. Only the
+    # input seek changes, not the clock used by analysis or captions.
+    direct_range = not source_segments and not remove_silence and not cut_ranges
+    seek_start = start_sec if direct_range else offset
     if source_segments and not direct:
         assembled = work_dir / "trimmed.mp4"
         _assemble_segments(video_path, source_segments, assembled, cancel_event=cancel_event)
@@ -538,7 +542,7 @@ def render_clip(
         keep_ranges = _subtract_cuts(keep_ranges, cut_ranges)
 
         trimmed_src = work_dir / "trimmed.mp4"
-        if source_segments:
+        if source_segments or direct_range:
             trimmed_src = video_path
         elif len(keep_ranges) <= 1:
             r0, r1 = keep_ranges[0]
@@ -615,7 +619,7 @@ def render_clip(
             if res_trim.returncode != 0:
                 raise RuntimeError(f"FFmpeg concat trim failed ({res_trim.returncode}): {str(res_trim.stderr)[-500:]}")
 
-        trimmed_info = {"duration":dur} if direct else probe_media(trimmed_src)
+        trimmed_info = {"duration":dur} if direct or direct_range else probe_media(trimmed_src)
         trimmed_dur = max(1.0, float(trimmed_info.get("duration") or dur))
 
         # Step 2: Compute exact Layout Studio geometry with Adaptive Smart Framing
@@ -679,7 +683,7 @@ def render_clip(
                 "Dialogue:" not in ass_path.read_text(encoding="utf-8-sig")):
             raise ValueError("Нет реплик в выбранном интервале")
         # Step 4: Assemble FFmpeg inputs & unified filtergraph
-        seek = ["-ss",f"{offset:.6f}","-t",f"{dur:.6f}"] if direct else []
+        seek = ["-ss",f"{seek_start:.6f}","-t",f"{dur:.6f}"] if direct or direct_range else []
         cmd = ["ffmpeg","-nostdin","-y",*seek,"-i",str(trimmed_src)]
         next_input_idx = 1
 
@@ -925,7 +929,7 @@ def render_clip(
         last_meta = {
             "export_path": str(out_mp4),
             "encoder": encoder,
-            "direct_seek": direct,
+            "direct_seek": direct or direct_range,
             "ass_path": str(ass_path) if add_subtitles and sub_metrics and ass_path.is_file() else None,
             "aspect": aspect,
             "layout": cur_layout,

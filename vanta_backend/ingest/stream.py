@@ -1,5 +1,8 @@
 """Finite public Twitch HLS only. Signed URLs live in memory until the next playlist refresh."""
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
+import wave
+import psutil
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -20,10 +23,11 @@ import httpx
 from ..config import BASE_DIR
 from ..core.clipmaster_errors import record_failure
 from ..core.jobs import check_cancelled, kill_process_tree, run_cancellable_subprocess
-from ..core.resources import guard, limits
+from ..core.resources import guard, limits, profile
+from ..core.hardware import _query_nvidia_smi
 from ..native import media
 from ..native.bridge import atomic
-from .downloader import probe_media, extract_audio_wav
+from .downloader import probe_media
 
 VOD = re.compile(r"https://(?:www\.)?twitch\.tv/videos/([0-9]{1,20})(?:[?#].*)?")
 NO_WINDOW = getattr(subprocess,"CREATE_NO_WINDOW",0)
@@ -31,6 +35,31 @@ TEMP = re.compile(r"(?:(?:a_)?\d+\.(?:ts|mp4|m4s)(?:\.part)?|(?:a_)?init_\d+\.mp
 SAFE_SEG_NAME = re.compile(r"^[a-zA-Z0-9_]+\.(?:ts|mp4|m4s)$")
 MAP_URI_RE = re.compile(r'URI="([^"]+)"')
 WORKER = BASE_DIR / "bin" / "vanta-stream-worker.exe"
+
+
+def _probe_window(path):
+    # Local, just-remuxed MP4. Read container metadata in-process when PyAV is available.
+    try:
+        import av
+        with av.open(str(path), format="mp4") as container:
+            return dict(vcodec=container.streams.video[0].codec_context.name,
+                        acodec=container.streams.audio[0].codec_context.name,
+                        duration=container.duration / av.time_base)
+    except (ImportError, OSError, IndexError, TypeError, ValueError, AttributeError):
+        return probe_media(path)
+
+
+def _prefetch_allowed(mode, limit, root, cuda):
+    if mode not in ("balanced","max") or not cuda or limit < 256*2**20:
+        return False
+    if (psutil.cpu_count() or 1) < 4 or psutil.cpu_percent() >= 90:
+        return False
+    if psutil.virtual_memory().available < (2.5 if mode=="max" else 3)*2**30:
+        return False
+    if shutil.disk_usage(root).free < limit + 512*2**20:
+        return False
+    gpu = _query_nvidia_smi()
+    return bool(gpu and gpu[2] >= 1024)
 
 
 class StreamError(RuntimeError):
@@ -344,6 +373,8 @@ class Stream:
                 cleanup(folder, self._defer_proxy)
         self.limit = min(4096,max(128,int(settings.get("stream_cache_mb",768)))) * 2**20
         self.client = httpx.Client(timeout=20, trust_env=False, follow_redirects=False)
+        self._selection = ExitStack()
+        self._last_cut = None
         self.signature = None
         self.audio_list = None
 
@@ -364,6 +395,8 @@ class Stream:
 
     def close(self):
         self.client.close()
+        self._selection.close()
+        self._last_cut = None
         if self.pending_proxy:
             try:
                 _unlink_temp(self.pending_proxy)
@@ -439,7 +472,7 @@ class Stream:
         return "\n".join(playlist) + "\n", urls, names, is_fmp4
 
     @contextmanager
-    def materialize(self, group, full, pct, label):
+    def materialize(self, group, full, pct, label, *, shared=False):
         start, end = group[0].start,group[-1].end
         folder = media.local(self.root / (("cut_" if full else "chunk_")+self.key(group)))
         folder.mkdir(exist_ok=True)
@@ -475,7 +508,8 @@ class Stream:
                             retained = media.inside(self.pending_proxy, self.root).stat().st_size
                         except FileNotFoundError:
                             self.pending_proxy = None
-                    budget = (min(self.limit-retained,shutil.disk_usage(folder).free-512*2**20)-8*2**20)//2
+                    capacity = (self.limit-retained)//(2 if shared else 1)
+                    budget = (min(capacity,shutil.disk_usage(folder).free-512*2**20)-12*2**20)//2
                     if budget < 1:
                         raise StreamError("Недостаточно места для кэша")
                     self.report("segments",pct,label)
@@ -499,12 +533,20 @@ class Stream:
                 if not v_is_fmp4:
                     ff_cmd.extend(["-bsf:a","aac_adtstoasc"])
             ff_cmd.extend(["-fs",str(budget+4*2**20),name])
+            if not full:
+                ff_cmd.extend(["-map","1:a:0" if a_m3u8 else "0:a:0","-ac","1","-ar","16000",
+                               "-c:a","pcm_s16le","-fs",str(8*2**20),"audio_16k.wav"])
             cp = run_cancellable_subprocess(ff_cmd,self.cancel,cwd=str(folder),timeout=120)
             if cp.returncode or not dest.is_file():
                 raise StreamError("Не удалось собрать HLS без перекодирования. Используйте Full Download.")
-            info = probe_media(dest)
+            info = _probe_window(dest)
             if info["vcodec"] not in ("h264","hevc") or info["acodec"]!="aac" or abs(info["duration"]-float(end-start))>.5:
                 raise StreamError("Нарушена синхронизация HLS или неподдерживаемые кодеки. Выберите Full Download.")
+            if not full:
+                with wave.open(str(folder/"audio_16k.wav"),"rb") as wav:
+                    if (wav.getframerate()!=16000 or wav.getnchannels()!=1 or
+                            abs(wav.getnframes()/16000-float(end-start))>.5):
+                        raise StreamError("Расхождение длительности аудио и видео")
             for fname in names:
                 _unlink_temp(folder / fname)
             yield dest
@@ -525,7 +567,56 @@ class Stream:
         group = [s for s in self.lists[1] if float(s.end)>start-6 and float(s.start)<end+6]
         if not group or len({s.epoch for s in group}) != 1:
             raise StreamError("Выбранный клип пересекает разрыв HLS. Для него нужна полная запись.")
-        return float(group[0].start), self.materialize(group,True,pct,"Получение фрагмента в исходном качестве")
+        # Only one full-quality range lives until replacement or stream.close().
+        if self._last_cut:
+            first,last,path = self._last_cut
+            if first <= group[0].start and group[-1].end <= last and path.is_file():
+                from contextlib import nullcontext
+                return float(first), nullcontext(path)
+        return float(group[0].start), self._select_cut(group,pct)
+
+    @contextmanager
+    def _select_cut(self, group, pct):
+        self._last_cut = None
+        self._selection.close()
+        path = self._selection.enter_context(self.materialize(group,True,pct,"Получение фрагмента в исходном качестве"))
+        self._last_cut = (group[0].start,group[-1].end,path)
+        yield path
+
+    @contextmanager
+    def proxy_queue(self):
+        """One network producer, one ordered ASR consumer. No speculative ASR."""
+        mode = self.settings.get("performance_mode", "balanced")
+        pending = None
+        executor = ThreadPoolExecutor(max_workers=1,thread_name_prefix="hls-next")
+        def prepare(group, pct, label, shared):
+            with profile(mode):
+                stack = ExitStack()
+                path = stack.enter_context(self.materialize(group,False,pct,label,shared=shared))
+                return stack,path
+
+        @contextmanager
+        def take(group, following, pct, label):
+            nonlocal pending
+            check_cancelled(self.cancel)
+            parallel = (following is not None and not self.pending_proxy and
+                        _prefetch_allowed(mode,self.limit,self.root,self.settings.get("use_cuda",True)))
+            if pending is None:
+                stack,path = prepare(group,pct,label,parallel)
+            else:
+                future,pending = pending,None
+                stack,path = future.result()
+            with stack:
+                check_cancelled(self.cancel)
+                if parallel:
+                    pending = executor.submit(prepare,following,pct,"Предзагрузка следующего окна",True)
+                yield path
+        try:
+            yield take
+        finally:
+            executor.shutdown(wait=True,cancel_futures=True)
+            if pending and not pending.cancelled() and pending.exception() is None:
+                pending.result()[0].close()
 
     def analyze(self, pid):
         from ..ai.transcriber import SpeechSession, transcribe_audio_chunked
@@ -572,7 +663,20 @@ class Stream:
                     sliced.append(b)
             return sliced
 
-        with SpeechSession(model,cfg.get("use_cuda",True),cfg.get("whisper_cpu_fallback",True)) as session:
+        fingerprint = [self.signature,model,lang,2]
+        def cached(group):
+            cache = media.local(self.root / ("chunk_"+self.key(group)) / "result.json")
+            try:
+                entry = json.loads(cache.read_text(encoding="utf-8"))
+            except (FileNotFoundError,ValueError):
+                return None
+            if isinstance(entry,dict) and entry.get("key")==fingerprint and all(
+                    isinstance(entry.get(k),list) for k in ("segments","events","candidates")):
+                return entry
+            return None
+
+        next_saved = cached(groups[0]) if groups else None
+        with self.proxy_queue() as take, SpeechSession(model,cfg.get("use_cuda",True),cfg.get("whisper_cpu_fallback",True)) as session:
             for i,group in enumerate(groups):
                 check_cancelled(self.cancel)
                 offset = float(group[0].start)
@@ -583,20 +687,13 @@ class Stream:
                     label += f" · {downloaded_duration/(time.monotonic()-began):.2f}×"
                 folder = media.local(self.root / ("chunk_"+self.key(group)))
                 cache = media.local(folder / "result.json")
-                fingerprint = [self.signature,model,lang,2]
-                saved = {}
-                if cache.exists():
-                    try:
-                        saved = json.loads(cache.read_text(encoding="utf-8"))
-                    except ValueError:
-                        pass
-                if not isinstance(saved,dict) or saved.get("key") != fingerprint or not all(
-                        isinstance(saved.get(k),list) for k in ("segments","events","candidates")):
-                    with self.materialize(group,False,pct,"Сегменты · "+label) as video:
+                saved = next_saved
+                following = groups[i+1] if i+1<len(groups) else None
+                next_saved = cached(following) if following else None
+                if saved is None:
+                    with take(group,following if next_saved is None else None,pct,"Сегменты · "+label) as video:
                         self.report("audio",pct,"Аудио · "+label)
-                        wav = extract_audio_wav(video,folder/"audio_16k.wav",self.cancel)
-                        if abs(probe_media(wav)["duration"]-float(group[-1].end-group[0].start))>.5:
-                            raise StreamError("Расхождение длительности аудио и видео")
+                        wav = video.with_name("audio_16k.wav")
                         tr = transcribe_audio_chunked(wav,folder,model,lang,cancel_event=self.cancel,session=session,
                             identity=self.key(group),progress_cb=lambda _,m:self.report("transcribing",pct,label+" · "+m))
                         self.report("discovering",pct,"Поиск событий · "+label)
