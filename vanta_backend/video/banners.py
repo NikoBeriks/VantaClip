@@ -773,10 +773,10 @@ def render_banner_png(
     return img, img.width, img.height
 
 
-def render_banner_thumbnail_bytes(preset_id: str, nick: str = "diinjka") -> bytes:
+def render_banner_thumbnail_bytes(preset_id: str, nick: str = "") -> bytes:
     """Render a crisp PNG thumbnail in memory for the visual Banner Library UI."""
     img, _, _ = render_banner_png(
-        {"preset": preset_id, "nick": nick or "streamer", "scale": 0.72},
+        {"preset": preset_id, "nick": nick or resolve_banner_preset(preset_id)["platform"], "scale": 0.72},
         canvas_w=1080,
         canvas_h=1920,
     )

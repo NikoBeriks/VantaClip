@@ -1569,7 +1569,7 @@ def studio_catalog_ep() -> dict[str, Any]:
 @app.get("/api/studio/banners/preview/{preset_id}")
 def banner_preview_ep(preset_id: str, nick: str | None = None) -> Response:
     prof = load_profile()
-    eff_nick = (nick or str(prof.get("twitch_nick") or "streamer")).lstrip("@") or "streamer"
+    eff_nick = (nick or str(prof.get("twitch_nick") or "")).lstrip("@")
     data = render_banner_thumbnail_bytes(preset_id, nick=eff_nick)
     return Response(content=data, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
 

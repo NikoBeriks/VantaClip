@@ -187,7 +187,7 @@ export function VisualStudioLibrary({
     reloadCatalog()
   }, [])
 
-  const profileNick = String(catalog?.profile?.twitch_nick || 'diinjka').replace(/^@/, '')
+  const profileNick = String(catalog?.profile?.twitch_nick || '').replace(/^@/, '')
 
   const handleSaveCustomLayout = async () => {
     if (!customLayoutName.trim()) return

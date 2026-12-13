@@ -247,7 +247,7 @@ export function OverlayCanvas({
           : { width: 416, height: 234 }
 
   const resolvePreviewText = (raw: string) => {
-    const tw = profileTwitch ? (profileTwitch.startsWith('@') ? profileTwitch : `@${profileTwitch}`) : '@diinjka'
+    const tw = profileTwitch ? (profileTwitch.startsWith('@') ? profileTwitch : `@${profileTwitch}`) : ''
     return (raw || '').replace(/\{twitch\}/g, tw).replace(/\{tiktok\}/g, tw).replace(/\{telegram\}/g, tw)
   }
 
@@ -711,7 +711,7 @@ export function OverlayCanvas({
         {/* Live Social Banners (all 24 presets, exact Pillow PNG, draggable) */}
         {!hideLiveOverlays && orderedBanners.map((b) => {
           const isSel = selectedItem?.kind === 'banner' && selectedItem.id === b.id
-          const effNick = (b.nick || profileTwitch || 'diinjka').replace(/^@/, '')
+          const effNick = (b.nick || profileTwitch || '').replace(/^@/, '')
           const bannerWidthPx = Math.round(dims.width * 0.58 * (b.scale || 1.0))
           return (
             <div
