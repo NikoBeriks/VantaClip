@@ -1,5 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {clamp,Doc,Layer,stamp,total,post} from './studioModel'
+// Keep at most one decoded strip while switching between the proof and live views.
+let cached:{key:string,pending:Promise<any>}|undefined
 type Props={cid:string,doc:Doc,time:number,seek:(t:number)=>void,select:(l:Layer|null)=>void,active?:string,
   update:(l:Layer)=>void,tool:(t:string)=>void,split:()=>void,origin:number}
 export function StudioTimeline({cid,doc:d,time,seek,select,active,update,tool,split,origin}:Props){
@@ -14,9 +16,14 @@ export function StudioTimeline({cid,doc:d,time,seek,select,active,update,tool,sp
     .find(v=>Math.abs(v-n)<.08)??n
   useEffect(()=>{
     let stale=false
-    post(cid+'/strip').then(s=>{if(!stale)setStrip(s)}).catch(()=>{if(!stale)setError('Миниатюры и волна недоступны')})
+    const key=cid+':'+origin+':'+d.base_kind
+    if(cached?.key!==key)cached={key,pending:post(cid+'/strip')}
+    cached.pending.then(s=>{if(!stale)setStrip(s)}).catch(()=>{
+      if(cached?.key===key)cached=undefined
+      if(!stale)setError('Миниатюры и волна недоступны')
+    })
     return ()=>{stale=true}
-  },[cid])
+  },[cid,origin,d.base_kind])
   let start=0
   return <section className="tracks">
     <div className="row"><button onClick={split}>Разделить</button><span>Шкала · {stamp(len)}</span>
