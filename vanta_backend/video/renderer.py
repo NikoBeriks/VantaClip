@@ -279,8 +279,11 @@ def _build_banners_ffmpeg_plan(
     cur = in_video_label
     inp_idx = first_input_idx
 
-    for i, b in enumerate(ordered):
-        eff_scale, eff_y = compute_adaptive_banner_scale(b, layout_id, geometry, canvas_w=canvas_w, canvas_h=canvas_h)
+    for i, b in enumerate(ordered, first_input_idx):
+        if b.get("studio"):
+            eff_scale, eff_y = b["scale"], b["y"]
+        else:
+            eff_scale, eff_y = compute_adaptive_banner_scale(b, layout_id, geometry, canvas_w=canvas_w, canvas_h=canvas_h)
         b_eff = {**b, "scale": eff_scale, "y": eff_y}
         png_p = work_dir / f"banner_{i}.png"
         _, pw, ph = render_banner_png(b_eff, canvas_w=canvas_w, canvas_h=canvas_h, out_png=png_p)
@@ -422,6 +425,8 @@ def render_clip(
     caption_bottom: float | None = None,
     caption_highlight: str | None = None,
     cues: list[dict] | None = None,
+    studio: bool = False,
+    caption_style: dict | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Render a clip to MP4 using NVENC (GTX 1660 SUPER) or CPU with bt709 color & Visual QC 2.0."""
@@ -647,6 +652,8 @@ def render_clip(
                 custom_segments=custom_subtitles,
                 game_zoom=eff_game_zoom,
             )
+            style = caption_style or {}
+            rgb = style.get("color")
             generate_word_highlight_ass(
                 transcript,
                 start_sec,
@@ -656,6 +663,8 @@ def render_clip(
                 height=target_h,
                 keep_ranges=keep_ranges if (cur_remove_silence or cut_ranges) else None,
                 highlight_color=caption_highlight,
+                studio_style=style, font_name=style.get("font"),
+                base_color="&H00"+rgb[5:7]+rgb[3:5]+rgb[1:3] if rgb else None,
                 preset=subtitle_preset,
                 censor_profanity=censor_profanity,
                 custom_segments=custom_subtitles,
@@ -666,6 +675,9 @@ def render_clip(
                 game_zoom=eff_game_zoom,
             )
 
+        if studio and add_subtitles and (not ass_path.is_file() or
+                "Dialogue:" not in ass_path.read_text(encoding="utf-8-sig")):
+            raise ValueError("Нет реплик в выбранном интервале")
         # Step 4: Assemble FFmpeg inputs & unified filtergraph
         seek = ["-ss",f"{offset:.6f}","-t",f"{dur:.6f}"] if direct else []
         cmd = ["ffmpeg","-nostdin","-y",*seek,"-i",str(trimmed_src)]
@@ -696,7 +708,7 @@ def render_clip(
                 in_label="0:v",
                 out_label="vlayout",
                 extra_input_start_idx=next_input_idx,
-                focus_cx_norm=float(framing_plan.get("focus_cx_norm", 0.5)),
+                focus_cx_norm=.5 if studio and not use_pan else float(framing_plan.get("focus_cx_norm", 0.5)),
                 pan_start_cx=float(framing_plan["pan_start_cx"]) if use_pan else None,
                 pan_end_cx=float(framing_plan["pan_end_cx"]) if use_pan else None,
                 clip_dur=trimmed_dur,
@@ -758,35 +770,58 @@ def render_clip(
             bnr_geom_for_scale = compute_layout_geometry(
                 "blur_backdrop", aspect=aspect, src_w=src_w, src_h=src_h, game_crop=clean_roi, game_zoom=max_z
             )
-        bnr_in, bnr_chains, cur_v_label, next_input_idx, bnr_boxes = _build_banners_ffmpeg_plan(
-            cur_banners,
-            target_w,
-            target_h,
-            trimmed_dur,
-            work_dir,
-            next_input_idx,
-            cur_v_label,
-            layout_id="blur_backdrop" if use_dyn_comp else cur_layout,
-            geometry=bnr_geom_for_scale,
-        )
-        cmd.extend(bnr_in)
-        fc_parts.extend(bnr_chains)
-        layer_boxes.extend(bnr_boxes)
+        if studio:
+            # One stable z-order across every visual track. Label indices are input IDs.
+            resolved_overlays = resolve_overlay_placeholders(overlays or [],load_profile(),clip_title=clip_title)
+            bnr_boxes = []
+            surfaces = [(kind,l) for kind,items in (("banner",cur_banners),("sticker",stickers),("overlay",resolved_overlays))
+                        for l in items or []]
+            for kind, layer in sorted(surfaces,key=lambda pair:pair[1]["z_index"]):
+                common = (target_w,target_h,trimmed_dur,work_dir,next_input_idx,cur_v_label)
+                if kind == "banner":
+                    args, chains, label, nxt, boxes = _build_banners_ffmpeg_plan([dict(layer,studio=True)], *common)
+                    bnr_boxes.extend(boxes)
+                elif kind == "sticker":
+                    args, chains, label, nxt = build_stickers_ffmpeg_plan([layer], *common)
+                else:
+                    args, chains, label = build_overlay_ffmpeg_plan([layer], *common)
+                    nxt = next_input_idx + args.count("-i")
+                if not chains or not args or label == cur_v_label:
+                    raise ValueError("Не удалось добавить обязательный слой " + layer["id"])
+                cmd.extend(args)
+                fc_parts.extend(chains)
+                next_input_idx, cur_v_label = nxt, label
+            layer_boxes.extend(bnr_boxes)
+        else:
+            bnr_in, bnr_chains, cur_v_label, next_input_idx, bnr_boxes = _build_banners_ffmpeg_plan(
+                cur_banners,
+                target_w,
+                target_h,
+                trimmed_dur,
+                work_dir,
+                next_input_idx,
+                cur_v_label,
+                layout_id="blur_backdrop" if use_dyn_comp else cur_layout,
+                geometry=bnr_geom_for_scale,
+            )
+            cmd.extend(bnr_in)
+            fc_parts.extend(bnr_chains)
+            layer_boxes.extend(bnr_boxes)
 
-        # Step 4c: Motion Studio Animated Stickers
-        stk_in, stk_chains, cur_v_label, next_input_idx = build_stickers_ffmpeg_plan(
-            stickers or [], target_w, target_h, trimmed_dur, work_dir, next_input_idx, cur_v_label
-        )
-        cmd.extend(stk_in)
-        fc_parts.extend(stk_chains)
+            # Step 4c: Motion Studio Animated Stickers
+            stk_in, stk_chains, cur_v_label, next_input_idx = build_stickers_ffmpeg_plan(
+                stickers or [], target_w, target_h, trimmed_dur, work_dir, next_input_idx, cur_v_label
+            )
+            cmd.extend(stk_in)
+            fc_parts.extend(stk_chains)
 
-        # Step 4d: Custom Branding Overlays
-        resolved_overlays = resolve_overlay_placeholders(overlays or [], load_profile(), clip_title=clip_title)
-        ov_in, ov_chains, cur_v_label = build_overlay_ffmpeg_plan(
-            resolved_overlays, target_w, target_h, trimmed_dur, work_dir, next_input_idx, cur_v_label
-        )
-        cmd.extend(ov_in)
-        fc_parts.extend(ov_chains)
+            # Step 4d: Custom Branding Overlays
+            resolved_overlays = resolve_overlay_placeholders(overlays or [], load_profile(), clip_title=clip_title)
+            ov_in, ov_chains, cur_v_label = build_overlay_ffmpeg_plan(
+                resolved_overlays, target_w, target_h, trimmed_dur, work_dir, next_input_idx, cur_v_label
+            )
+            cmd.extend(ov_in)
+            fc_parts.extend(ov_chains)
 
         fc_parts.append(
             f"[{cur_v_label}]format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]"

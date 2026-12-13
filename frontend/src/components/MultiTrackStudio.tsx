@@ -1,1284 +1,415 @@
-import { useEffect, useMemo, useState } from 'react'
-import { api, clipUrl, projectSourceUrl } from '../api'
-import { ClipItem, MomentItem, OverlayLayer, StreamerProfile, UserTemplate } from '../types'
-import {
-  OverlayCanvas,
-  SelectedCanvasItem,
-  SubtitleStyleMeta,
-  TranscriptSegment,
-  clampToSafeZone,
-  isLayerOutsideSafeZone,
-} from './OverlayCanvas'
-import { BannerItem, StickerItem, VisualStudioLibrary } from './VisualStudioLibrary'
-import { FreeformRegion, NormRect } from './FreeformLayoutEditor'
+import {useEffect,useRef,useState} from 'react'
+import {api,clipUrl,mediaUrl} from '../api'
+import {ClipItem,MomentItem} from '../types'
+import {FreeformLayoutEditor} from './FreeformLayoutEditor'
+import {StudioMonitor,Transport} from './StudioMonitor'
+import {StudioTimeline} from './StudioTimeline'
+import {cut,clamp,Doc,id,Layer,Line,Plan,post,splitLine,splitVideo,stamp,still,studio,total} from './studioModel'
+import './studio.css'
 
-interface Props {
-  projectId: string | null
-  initialMoment: MomentItem | null
-  initialClip?: ClipItem | null
-}
+type Props={projectId:string|null,initialMoment:MomentItem|null,initialClip?:ClipItem|null,onBack:()=>void}
+const tools=['Монтаж','Кадрирование','Субтитры','Баннеры','Текст','Стикеры','Эффекты','Звук','Шаблоны']
+const names={text:'Текст',image:'Логотип',banner:'Баннер',sticker:'Стикер'}
+const fallback={x:0,y:0,w:.32,h:.32}
+const range=(label:string,n:number,a:number,b:number,change:(v:number)=>void,step=.01)=>
+  <label className="slider">{label}<output>{Number(n.toFixed(2))}</output>
+    <input type="range" min={a} max={b} step={step} value={n} onChange={e=>change(+e.target.value)}/></label>
+const num=(n:number,change:(v:number)=>void)=><input type="number" step={.01} min={0} value={Number(n.toFixed(3))} onChange={e=>change(+e.target.value)}/>
 
-interface EditState {
-  title: string
-  start_time: number
-  end_time: number
-  aspect: '9:16' | '16:9' | '1:1' | '4:5'
-  layout: string
-  split_ratio: number
-  template: string
-  subtitle_preset: string
-  subtitle_scale: number
-  transition: string
-  sfx_style: string
-  safe_zone_platform: 'tiktok' | 'shorts' | 'reels' | 'none'
-  volume_gain: number
-  normalize_audio: boolean
-  denoise_audio: boolean
-  overlays: OverlayLayer[]
-  banners: BannerItem[]
-  stickers: StickerItem[]
-  cut_ranges: [number, number][]
-  cam1_crop?: NormRect
-  cam2_crop?: NormRect
-  custom_regions?: FreeformRegion[]
-}
-
-function makeDefaultLayer(role: string, text: string, y = 0.14): OverlayLayer {
-  return {
-    id: `lyr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-    kind: 'text',
-    role,
-    text,
-    x: 0.08,
-    y,
-    width: 0.44,
-    font_family: 'Segoe UI',
-    font_size: 36,
-    color: '#F4F6FA',
-    opacity: 0.96,
-    stroke_color: '#080A0E',
-    stroke_width: 2,
-    shadow_enabled: true,
-    shadow_color: '#000000',
-    shadow_blur: 6,
-    glow_enabled: false,
-    glow_color: '#C8D2E2',
-    bg_enabled: true,
-    bg_color: '#0D1017',
-    bg_opacity: 0.76,
-    bg_radius: 14,
-    letter_spacing: 0,
-    align: 'left',
-    rotation: 0,
-    z_index: 20,
-    animation: 'fade_in',
-    timing_mode: 'full',
-    start_sec: 0,
-    duration_sec: 4,
-    fade_out_sec: 0.35,
-    period_sec: 10,
-    visible: true,
+export function MultiTrackStudio({projectId,initialMoment,initialClip,onBack}:Props){
+  const [cid,setCid]=useState(initialClip?.id||'')
+  const [clips,setClips]=useState<ClipItem[]>([])
+  const [err,setErr]=useState('')
+  const [busy,setBusy]=useState(false)
+  const [loaded,setLoaded]=useState<any>()
+  useEffect(()=>{
+    let stale=false
+    setLoaded(undefined)
+    if(cid){
+      Promise.all([post(cid+'/open'),api.studioCatalog(),api.templates()]).then(([info,cat,t])=>{
+        if(!stale)setLoaded({info,cat,templates:t.templates})
+      }).catch(e=>{if(!stale)setErr(e.message)})
+    }else if(!initialMoment)api.allClips().then(r=>{if(!stale)setClips(r.clips||[])}).catch(e=>setErr(e.message))
+    return ()=>{stale=true}
+  },[cid])
+  async function create(){
+    if(!initialMoment||!projectId)return
+    setBusy(true)
+    try{
+      const r=await api.saveClip({project_id:projectId,title:initialMoment.title,start_time:initialMoment.start,
+        end_time:initialMoment.end,layout:'blur_backdrop',aspect:'9:16',timeline:{}})
+      setCid(r.clip.id)
+    }catch(e:any){setErr(e.message)}finally{setBusy(false)}
   }
+  if(loaded)return <Editor key={cid} cid={cid} {...loaded} onBack={onBack}/>
+  return <section><button onClick={onBack}>← Нарезки</button><h1>{initialMoment?.title||'VANTA Studio'}</h1>
+    {err?<p role="alert">{err}</p>:cid?<p>Подготавливаем видео для монтажа…</p>:
+      initialMoment?<button className="primary" disabled={busy} onClick={create}>Создать монтажный документ</button>:
+      <><p>Выберите нарезку или сохранённый план.</p>{clips.map(c=><button key={c.id} onClick={()=>setCid(c.id)}>{c.title}</button>)}</>}
+  </section>
 }
 
-function normalizeBanner(b: any, idx: number, fallbackNick: string): BannerItem {
-  return {
-    id: String(b.id || `bnr_${idx}_${b.preset || 'twitch'}`),
-    platform: String(b.platform || 'twitch'),
-    preset: String(b.preset || 'twitch_purple_white'),
-    nick: String(b.nick || fallbackNick || 'diinjka'),
-    custom_text: String(b.custom_text || ''),
-    x: Number(b.x ?? 0.5),
-    y: Number(b.y ?? 0.21),
-    scale: Number(b.scale ?? 1.0),
-    opacity: Number(b.opacity ?? 0.98),
-    timing_mode: String(b.timing_mode || 'full'),
-    start_sec: Number(b.start_sec ?? 0),
-    duration_sec: Number(b.duration_sec ?? 999),
-    animation: String(b.animation || 'fade_in'),
-    visible: b.visible !== false,
-    z_index: Number(b.z_index ?? 20),
+function Editor({cid,info,cat,templates,onBack}:{cid:string,info:any,cat:any,templates:any[],onBack:()=>void}){
+  const key='studio.2.'+cid
+  const [d,setDoc]=useState<Doc>(info.document)
+  const [tool,setTool]=useState('Монтаж'), [selected,setSelected]=useState('')
+  const [time,setTime]=useState(0),[message,msg]=useState(''),[mode,setMode]=useState('')
+  const [busy,setBusy]=useState(''),[saving,setSaving]=useState(false)
+  const [command,setCommand]=useState(''),[manualName,setName]=useState('')
+  const [hasExport,setExport]=useState(info.export),[rev,setRev]=useState(0)
+  const [collapsed,fold]=useState(false),[panel,setPanel]=useState(true)
+  const [past,setPast]=useState<Doc[]>([]),[future,setFuture]=useState<Doc[]>([])
+  const [saved,setSaved]=useState<Doc|null>(info.document)
+  const current=useRef<Doc>(d),version=useRef(info.version),savingNow=useRef<Promise<void>|null>(null)
+  const committed=useRef<Doc|null>(info.document),transport=useRef<Transport>(null),alive=useRef(true)
+  const p=d.plan,len=total(p),l=d.layers.find(x=>x.id===selected),dirty=saved!==d
+  const seek=(t:number)=>transport.current?.seek(t)
+  const switchTool=(t:string)=>{setTool(t);setPanel(true);setSelected('')}
+  const select=(x:Layer|null)=>{setSelected(x?.id||'');if(x)setPanel(true)}
+  const change=(next:Doc)=>{
+    if(busy)return
+    setMode('');current.current=next;setDoc(next)
+    try{localStorage.setItem(key,JSON.stringify({version:version.current,doc:next}))}
+    catch{msg('Не удалось записать локальный черновик. Сохраните изменения перед выходом.')}
   }
-}
-
-function normalizeSticker(s: any, idx: number): StickerItem {
-  return {
-    id: String(s.id || `stk_${idx}_${s.sticker_id || 'item'}`),
-    sticker_id: String(s.sticker_id || ''),
-    name: String(s.name || s.sticker_id || 'Стикер'),
-    asset_path: s.asset_path,
-    effect: String(s.effect || 'pop'),
-    x: Number(s.x ?? 0.8),
-    y: Number(s.y ?? 0.22),
-    scale: Number(s.scale ?? 0.85),
-    opacity: Number(s.opacity ?? 0.96),
-    delay: Number(s.delay ?? 0.4),
-    duration: Number(s.duration ?? 4.0),
-    loop: s.loop !== false,
-    z_index: Number(s.z_index ?? 25),
-    visible: s.visible !== false,
+  const commit=(next:Doc)=>{
+    if(busy)return
+    setPast([...past.slice(-49),d]);setFuture([]);change(next)
   }
-}
-
-export function MultiTrackStudio({ projectId, initialMoment, initialClip }: Props) {
-  const [clips, setClips] = useState<ClipItem[]>([])
-  const [activeClipId, setActiveClipId] = useState<string | null>(null)
-  const [activeVersion, setActiveVersion] = useState<number | null>(null)
-  const [activeExportPath, setActiveExportPath] = useState<string | null>(null)
-  const [sourceAvailable, setSourceAvailable] = useState<boolean>(false)
-  const [previewMode, setPreviewMode] = useState<'source' | 'export'>('source')
-  const [exportRev, setExportRev] = useState<number>(Date.now())
-  const [transcriptSegments, setTranscriptSegments] = useState<TranscriptSegment[]>([])
-  const [templates, setTemplates] = useState<UserTemplate[]>([])
-  const [profile, setProfile] = useState<StreamerProfile | null>(null)
-  const [meta, setMeta] = useState<any>(null)
-  const [studioCatalog, setStudioCatalog] = useState<any>(null)
-  const [selectedItem, setSelectedItem] = useState<SelectedCanvasItem>(null)
-  const [showSafeZones, setShowSafeZones] = useState(true)
-  const [cutStart, setCutStart] = useState(5)
-  const [cutEnd, setCutEnd] = useState(8)
-  const [aiCmd, setAiCmd] = useState('')
-  const [dirty, setDirty] = useState(false)
-
-  const [state, setState] = useState<EditState>({
-    title: 'Новый клип',
-    start_time: 0,
-    end_time: 28,
-    aspect: '9:16',
-    layout: 'blur_backdrop',
-    split_ratio: 0.35,
-    template: 'vanta_obsidian',
-    subtitle_preset: 'active_word_pill',
-    subtitle_scale: 1.0,
-    transition: 'none',
-    sfx_style: 'none',
-    safe_zone_platform: 'tiktok',
-    volume_gain: 1.0,
-    normalize_audio: true,
-    denoise_audio: false,
-    overlays: [],
-    banners: [],
-    stickers: [],
-    cut_ranges: [],
+  const patch=(m:Partial<Doc>)=>commit({...d,...m})
+  const plan=(m:Partial<Plan>)=>patch({plan:{...p,...m},manual:Array.from(new Set([...d.manual,...Object.keys(m)]))})
+  const mix=(m:Partial<Plan['mix']>)=>plan({mix:{...p.mix,...m}})
+  const frame=(m:Partial<Plan>,framing_mode='manual')=>patch({plan:{...p,framing:still,...m},framing_mode,
+    manual:Array.from(new Set([...d.manual,'layout']))})
+  const update=(x:Layer)=>patch({layers:d.layers.map(y=>y.id===x.id?x:y)})
+  const undo=()=>{if(past.length&&!busy){setPast(past.slice(0,-1));setFuture([d,...future]);change(past[past.length-1])}}
+  const redo=()=>{if(future.length&&!busy){setPast([...past,d]);setFuture(future.slice(1));change(future[0])}}
+  const attempt=(fn:()=>void)=>{try{fn()}catch(e:any){msg(e.message)}}
+  const split=()=>attempt(()=>{
+    if(!l)return commit(splitVideo(d,time))
+    if(l.locked||time<=l.start+.1||time>=l.end-.1)throw Error('Поместите курсор внутри разблокированного слоя.')
+    const next={...l,start:time,id:id()}
+    patch({layers:[...d.layers.map(v=>v.id===l.id?{...l,end:time}:v),next]});select(next)
   })
-  const [undoStack, setUndoStack] = useState<EditState[]>([])
-  const [redoStack, setRedoStack] = useState<EditState[]>([])
-  const [removeSilence, setRemoveSilence] = useState(false)
-  const [addSubtitles, setAddSubtitles] = useState(true)
-  const [addZoom, setAddZoom] = useState(false)
-  const [censorProfanity, setCensorProfanity] = useState(false)
-  const [customSubText, setCustomSubText] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [statusMsg, setStatusMsg] = useState('')
-  const [qcInfo, setQcInfo] = useState<any>(null)
-
-  const effectiveProjectId = initialClip?.project_id || projectId
-
-  useEffect(() => {
-    Promise.all([api.templates(), api.profile(), api.brandingMeta(), api.studioCatalog()])
-      .then(([tRes, pRes, mRes, cRes]) => {
-        setTemplates(tRes.templates || [])
-        setProfile(pRes.profile)
-        setMeta(mRes)
-        setStudioCatalog(cRes)
-      })
-      .catch(() => {})
-  }, [])
-
-  const applyClipToEditor = (c: ClipItem, hasSource: boolean) => {
-    const tl = c.timeline || {}
-    const nick = String(profile?.twitch_nick || 'diinjka').replace(/^@/, '')
-    setActiveClipId(c.id)
-    setActiveVersion(typeof tl.native_version === 'number' ? tl.native_version : null)
-    setActiveExportPath(c.export_path || null)
-    setState({
-      title: c.title,
-      start_time: c.start_time,
-      end_time: c.end_time,
-      aspect: (c.aspect as any) || '9:16',
-      layout: c.layout || 'blur_backdrop',
-      split_ratio: Number(tl.split_ratio ?? 0.35),
-      template: tl.template || 'vanta_obsidian',
-      subtitle_preset: tl.subtitle_preset || 'active_word_pill',
-      subtitle_scale: Number(tl.subtitle_scale ?? 1.0),
-      transition: tl.transition || 'none',
-      sfx_style: tl.sfx_style || 'none',
-      safe_zone_platform: tl.safe_zone_platform || 'tiktok',
-      volume_gain: Number(tl.volume_gain ?? 1.0),
-      normalize_audio: tl.normalize_audio !== false,
-      denoise_audio: Boolean(tl.denoise_audio),
-      overlays: Array.isArray(tl.overlays) ? tl.overlays : [],
-      banners: Array.isArray(tl.banners) ? tl.banners.map((b: any, i: number) => normalizeBanner(b, i, nick)) : [],
-      stickers: Array.isArray(tl.stickers) ? tl.stickers.map((s: any, i: number) => normalizeSticker(s, i)) : [],
-      cut_ranges: Array.isArray(tl.cut_ranges) ? tl.cut_ranges : [],
-      cam1_crop: tl.cam1_crop || undefined,
-      cam2_crop: tl.cam2_crop || undefined,
-      custom_regions: Array.isArray(tl.custom_regions) ? tl.custom_regions : undefined,
-    })
-    setRemoveSilence(Boolean(tl.remove_silence))
-    setAddSubtitles(tl.add_subtitles !== false)
-    setAddZoom(Boolean(tl.add_zoom))
-    setUndoStack([])
-    setRedoStack([])
-    setSelectedItem(null)
-    setDirty(false)
-    setPreviewMode(hasSource ? 'source' : 'export')
+  const remove=()=>{if(l&&!l.locked){patch({layers:d.layers.filter(v=>v!==l)});select(null)}}
+  const insert=(kind:Layer['kind'],data:Partial<Layer>)=>{
+    const x:Layer={kind,id:id(),x:.5,y:p.layout==='top_cam'?.39:.18,start:0,end:len,
+      visible:true,locked:false,opacity:1,scale:1,animation:'none',z_index:Math.min(1000,Math.max(10,...d.layers.map(a=>a.z_index))+1),...data}
+    patch({layers:[...d.layers,x]});select(x)
+    if(time<x.start||time>=x.end)seek(x.start)
   }
-
-  const loadClips = async (preserveSelection = false) => {
-    const pid = effectiveProjectId
-    if (!pid) return
-    const r = await api.projectDetail(pid)
-    const hasSrc = Boolean(r.source_available)
-    setSourceAvailable(hasSrc)
-    setTranscriptSegments(Array.isArray(r.transcript) ? r.transcript : [])
-    setClips(r.clips || [])
-    if (preserveSelection && activeClipId) {
-      const updated = (r.clips || []).find((x: ClipItem) => x.id === activeClipId)
-      if (updated) {
-        setActiveExportPath(updated.export_path || null)
-        setActiveVersion(typeof updated.timeline?.native_version === 'number' ? updated.timeline.native_version : null)
-      }
-      return
-    }
-    if (initialClip) {
-      const fresh = (r.clips || []).find((x: ClipItem) => x.id === initialClip.id) || initialClip
-      applyClipToEditor(fresh, hasSrc)
-    } else if (r.clips?.length && !activeClipId) {
-      applyClipToEditor(r.clips[0], hasSrc)
-    } else {
-      setPreviewMode(hasSrc ? 'source' : 'export')
-    }
-  }
-
-  useEffect(() => {
-    loadClips().catch(() => {})
-  }, [projectId, initialClip])
-
-  useEffect(() => {
-    if (initialMoment) {
-      const defTpl = templates.find((t) => t.id === (profile?.default_template_id || 'vanta_obsidian'))
-      pushState({
-        ...state,
-        title: initialMoment.title,
-        start_time: initialMoment.start,
-        end_time: initialMoment.end,
-        overlays: defTpl?.overlays?.length ? defTpl.overlays : state.overlays,
-      })
-      setCustomSubText(initialMoment.text || '')
-      setActiveClipId(null)
-      setActiveExportPath(null)
-      if (sourceAvailable) setPreviewMode('source')
-    }
-  }, [initialMoment])
-
-  const pushState = (next: EditState) => {
-    setUndoStack((u) => [...u.slice(-29), state])
-    setRedoStack([])
-    setState(next)
-    setDirty(true)
-  }
-
-  const patchState = (updater: (prev: EditState) => EditState) => {
-    setState(updater)
-    setDirty(true)
-  }
-
-  const undo = () => {
-    if (!undoStack.length) return
-    const prev = undoStack[undoStack.length - 1]
-    setUndoStack((u) => u.slice(0, -1))
-    setRedoStack((r) => [...r, state])
-    setState(prev)
-    setDirty(true)
-  }
-
-  const redo = () => {
-    if (!redoStack.length) return
-    const next = redoStack[redoStack.length - 1]
-    setRedoStack((r) => r.slice(0, -1))
-    setUndoStack((u) => [...u, state])
-    setState(next)
-    setDirty(true)
-  }
-
-  const resetStyling = () => {
-    pushState({
-      ...state,
-      layout: 'blur_backdrop',
-      subtitle_preset: 'active_word_pill',
-      subtitle_scale: 1.0,
-      transition: 'none',
-      sfx_style: 'none',
-      overlays: [],
-      banners: [],
-      stickers: [],
-    })
-    setSelectedItem(null)
-    setStatusMsg('Оформление сброшено к базовым настройкам. Нажмите «Сохранить» или «Применить и отрендерить MP4».')
-  }
-
-  const applyTemplate = (tplId: string) => {
-    const tpl = templates.find((t) => t.id === tplId)
-    if (!tpl) return
-    pushState({
-      ...state,
-      template: tpl.id,
-      aspect: tpl.aspect,
-      layout: tpl.layout,
-      subtitle_preset: tpl.subtitle_preset,
-      subtitle_scale: tpl.subtitle_scale ?? 1.0,
-      transition: tpl.transition,
-      sfx_style: tpl.sfx_style,
-      safe_zone_platform: tpl.safe_zone_platform,
-      normalize_audio: tpl.normalize_audio,
-      denoise_audio: tpl.denoise_audio,
-      overlays: tpl.overlays ? JSON.parse(JSON.stringify(tpl.overlays)) : [],
-    })
-    setAddZoom(tpl.add_zoom)
-    setRemoveSilence(tpl.remove_silence)
-    setStatusMsg(`Применён шаблон «${tpl.name}»`)
-  }
-
-  const updateLayer = (id: string, patch: Partial<OverlayLayer>) => {
-    patchState((prev) => ({
-      ...prev,
-      overlays: prev.overlays.map((l) => (l.id === id ? { ...l, ...patch } : l)),
-    }))
-  }
-
-  const updateBanner = (id: string, patch: Partial<BannerItem>) => {
-    patchState((prev) => ({
-      ...prev,
-      banners: prev.banners.map((b) => (b.id === id ? { ...b, ...patch } : b)),
-    }))
-  }
-
-  const updateSticker = (id: string, patch: Partial<StickerItem>) => {
-    patchState((prev) => ({
-      ...prev,
-      stickers: prev.stickers.map((s) => (s.id === id ? { ...s, ...patch } : s)),
-    }))
-  }
-
-  const addTextLayer = (role: string, defaultText: string) => {
-    const lyr = makeDefaultLayer(role, defaultText, 0.14 + (state.overlays.length % 4) * 0.08)
-    pushState({ ...state, overlays: [...state.overlays, lyr] })
-    setSelectedItem({ kind: 'overlay', id: lyr.id })
-  }
-
-  const uploadImageOverlay = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0]
-    if (!f) return
-    const r = await api.uploadAsset(f)
-    const lyr: OverlayLayer = {
-      ...makeDefaultLayer('logo', '', 0.14),
-      kind: 'image',
-      image_path: r.path,
-      width: 0.16,
-      bg_enabled: false,
-    }
-    pushState({ ...state, overlays: [...state.overlays, lyr] })
-    setSelectedItem({ kind: 'overlay', id: lyr.id })
-    setStatusMsg(`Добавлено PNG-изображение: ${r.filename}`)
-  }
-
-  const duplicateSelected = () => {
-    if (!selectedItem) return
-    if (selectedItem.kind === 'overlay') {
-      const src = state.overlays.find((l) => l.id === selectedItem.id)
-      if (!src) return
-      const copy: OverlayLayer = {
-        ...JSON.parse(JSON.stringify(src)),
-        id: `lyr_${Date.now()}`,
-        x: Math.min(0.8, src.x + 0.04),
-        y: Math.min(0.8, src.y + 0.04),
-      }
-      pushState({ ...state, overlays: [...state.overlays, copy] })
-      setSelectedItem({ kind: 'overlay', id: copy.id })
-    } else if (selectedItem.kind === 'banner') {
-      const src = state.banners.find((b) => b.id === selectedItem.id)
-      if (!src) return
-      const copy: BannerItem = { ...src, id: `bnr_${Date.now()}`, y: Math.min(0.85, src.y + 0.08) }
-      pushState({ ...state, banners: [...state.banners, copy] })
-      setSelectedItem({ kind: 'banner', id: copy.id })
-    } else if (selectedItem.kind === 'sticker') {
-      const src = state.stickers.find((s) => s.id === selectedItem.id)
-      if (!src) return
-      const copy: StickerItem = { ...src, id: `stk_${Date.now()}`, x: Math.max(0.1, src.x - 0.08) }
-      pushState({ ...state, stickers: [...state.stickers, copy] })
-      setSelectedItem({ kind: 'sticker', id: copy.id })
-    }
-  }
-
-  const deleteSelected = () => {
-    if (!selectedItem) return
-    if (selectedItem.kind === 'overlay') {
-      pushState({ ...state, overlays: state.overlays.filter((l) => l.id !== selectedItem.id) })
-    } else if (selectedItem.kind === 'banner') {
-      pushState({ ...state, banners: state.banners.filter((b) => b.id !== selectedItem.id) })
-    } else if (selectedItem.kind === 'sticker') {
-      pushState({ ...state, stickers: state.stickers.filter((s) => s.id !== selectedItem.id) })
-    }
-    setSelectedItem(null)
-  }
-
-  const saveAsTemplate = async (setDefault = true) => {
-    const name = window.prompt('Название пользовательского шаблона:', `Мой стиль (${state.title.slice(0, 18) || 'VANTA'})`)
-    if (!name || !name.trim()) return
-    setBusy(true)
-    try {
-      const saved = await api.saveTemplate({
-        name: name.trim(),
-        description: `Создано из редактора (${state.overlays.length + state.banners.length + state.stickers.length} слоёв)`,
-        aspect: state.aspect,
-        layout: state.layout,
-        subtitle_preset: state.subtitle_preset,
-        subtitle_scale: state.subtitle_scale,
-        transition: state.transition,
-        sfx_style: state.sfx_style,
-        add_zoom: addZoom,
-        remove_silence: removeSilence,
-        normalize_audio: state.normalize_audio,
-        denoise_audio: state.denoise_audio,
-        composition_mode: profile?.edit_style || 'auto',
-        safe_zone_platform: state.safe_zone_platform,
-        overlays: state.overlays,
-      } as any)
-      if (setDefault && saved?.template?.id) {
-        await api.saveProfile({ default_template_id: saved.template.id, auto_apply_profile: true })
-      }
-      const [tRes, pRes] = await Promise.all([api.templates(), api.profile()])
-      setTemplates(tRes.templates || [])
-      setProfile(pRes.profile)
-      if (saved?.template?.id) {
-        setState((prev) => ({ ...prev, template: saved.template.id }))
-      }
-      setStatusMsg(`Шаблон «${saved.template.name}» сохранён и назначен по умолчанию.`)
-    } catch (err: any) {
-      setStatusMsg(`Ошибка сохранения шаблона: ${err.message}`)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const buildCustomSubtitles = () => {
-    if (!customSubText.trim()) return undefined
-    const lines = customSubText.split(/\n+/).map((s) => s.trim()).filter(Boolean)
-    if (!lines.length) return undefined
-    const dur = Math.max(2, state.end_time - state.start_time)
-    const step = dur / lines.length
-    return lines.map((txt, idx) => ({
-      start: state.start_time + idx * step,
-      end: state.start_time + (idx + 1) * step,
-      text: txt,
-    }))
-  }
-
-  const persistClipPlan = async (): Promise<string | null> => {
-    const pid = effectiveProjectId
-    if (!pid) {
-      setStatusMsg('Сначала выберите трансляцию или клип.')
-      return null
-    }
-    const saved = await api.saveClip({
-      project_id: pid,
-      clip_id: activeClipId,
-      expected_version: activeVersion,
-      title: state.title,
-      start_time: state.start_time,
-      end_time: state.end_time,
-      aspect: state.aspect,
-      layout: state.layout,
-      timeline: {
-        template: state.template,
-        subtitle_preset: state.subtitle_preset,
-        subtitle_scale: state.subtitle_scale,
-        transition: state.transition,
-        sfx_style: state.sfx_style,
-        safe_zone_platform: state.safe_zone_platform,
-        volume_gain: state.volume_gain,
-        normalize_audio: state.normalize_audio,
-        denoise_audio: state.denoise_audio,
-        overlays: state.overlays,
-        banners: state.banners,
-        stickers: state.stickers,
-        split_ratio: state.split_ratio,
-        cam1_crop: state.cam1_crop,
-        cam2_crop: state.cam2_crop,
-        custom_regions: state.custom_regions,
-        cut_ranges: state.cut_ranges,
-        remove_silence: removeSilence,
-        add_subtitles: addSubtitles,
-        add_zoom: addZoom,
-        custom_subtitles: buildCustomSubtitles(),
-      },
-    })
-    const cid = saved.clip.id
-    setActiveClipId(cid)
-    setActiveVersion(typeof saved.clip.timeline?.native_version === 'number' ? saved.clip.timeline.native_version : null)
-    setDirty(false)
-    return cid
-  }
-
-  const saveChangesOnly = async () => {
+  const duplicate=()=>{if(l&&!l.locked)insert(l.kind,{...l,id:id(),y:clamp(l.y+.09,.04,.94),z_index:Math.min(1000,l.z_index+1)})}
+  const save=async(force=false)=>{
+    if(savingNow.current)await savingNow.current
+    if(!alive.current||(!force&&committed.current===current.current))return
+    const snapshot=current.current
     setSaving(true)
-    setStatusMsg('Сохранение плана монтажа...')
-    try {
-      const cid = await persistClipPlan()
-      if (cid) {
-        setStatusMsg('Изменения сохранены в проект. Для записи нового MP4 нажмите «Применить и отрендерить MP4».')
-        await loadClips(true)
+    const op=post(cid+'/save?expected='+version.current,snapshot).then(r=>{
+      version.current=r.version;committed.current=snapshot
+      if(!alive.current)return
+      setSaved(snapshot)
+      if(current.current===snapshot)localStorage.removeItem(key)
+      else localStorage.setItem(key,JSON.stringify({version:r.version,doc:current.current}))
+    }).finally(()=>{savingNow.current=null;if(alive.current)setSaving(false)})
+    savingNow.current=op
+    return op
+  }
+  const report=(e:Error)=>msg(e.message)
+  useEffect(()=>{
+    alive.current=true
+    const pending=localStorage.getItem(key)
+    if(pending){
+      try{
+        const r=JSON.parse(pending)
+        if(r.version===version.current&&r.doc.base_kind===info.document.base_kind){
+          if(confirm('Восстановить несохранённый монтаж?'))commit(r.doc)
+        }else msg('Есть черновик другой версии. Он не применён, чтобы сохранить более свежие изменения.')
+      }catch{msg('Не удалось прочитать черновик. Открыта сохранённая версия.')}
+    }
+    return ()=>{alive.current=false}
+  },[])
+  useEffect(()=>{
+    if(!dirty||busy)return
+    const timer=setTimeout(()=>void save().catch(report),1200)
+    return ()=>clearTimeout(timer)
+  },[d,busy])
+  useEffect(()=>{
+    function leave(e:Event){
+      if((dirty||busy||saving)&&(e.type==='beforeunload'||!confirm('Есть незавершённые изменения или операция. Выйти из редактора?')))e.preventDefault()
+    }
+    function keydown(e:KeyboardEvent){
+      if((e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable=true]')||busy)return
+      const action:Record<string,()=>void>=e.ctrlKey?{KeyS:()=>void save(true).catch(report),KeyZ:undo,KeyY:redo,KeyD:duplicate,KeyB:split}:
+        {Space:()=>transport.current?.toggle(),Delete:remove,Escape:()=>select(null)}
+      if(action[e.code]){e.preventDefault();action[e.code]()}
+    }
+    window.addEventListener('keydown',keydown);window.addEventListener('beforeunload',leave);window.addEventListener('studio-leave',leave)
+    return ()=>{window.removeEventListener('keydown',keydown);window.removeEventListener('beforeunload',leave);window.removeEventListener('studio-leave',leave)}
+  })
+  async function run(action:'render'|'preview'|'speech'|'check'|'camera'){
+    if(busy)return
+    setBusy(({speech:'Распознаём речь…',render:'Создаём MP4…',preview:'Готовим контрольный MP4…',check:'Проверяем монтаж…',camera:'Ищем камеру…'})[action])
+    msg('')
+    try{
+      await save(!dirty&&committed.current===info.document)
+      const route=action==='speech'||action==='camera'?action:'render'
+      const r=await post(cid+'/'+route+'?expected='+version.current+'&preview='+(action==='preview')+'&check='+(action==='check'))
+      if(!alive.current||current.current!==d)return
+      if(action==='speech'){
+        if(!r.length)return msg('Речь не найдена. Добавьте реплику вручную.')
+        patch({captions:r,plan:{...p,add_subtitles:true}});seek(r[0].start)
+      }else if(action==='camera'){
+        if(!r.is_real_webcam)return msg('Камера не подтверждена. Композиция сохранена. Можно указать область вручную.')
+        frame({cam1_crop:r.cam1_crop,layout:p.aspect==='9:16'?'top_cam':'fit_16_9',split_ratio:.33},'auto')
+      }else if(action==='check')msg('Исходник, слои и интервалы проверены. Изображение и звук проверьте в контрольном MP4.')
+      else if(action==='preview')setMode(studio+cid+'/proof/'+r.render_id)
+      else{
+        setExport(true);setRev(version.current);setMode(clipUrl(cid)+'/video?v='+version.current)
+        msg(r.qc?.ok?'MP4 сохранён в библиотеке.':'MP4 создан. Требуется просмотр качества.')
       }
-    } catch (err: any) {
-      setStatusMsg(`Ошибка сохранения: ${err.message}`)
-    } finally {
-      setSaving(false)
-    }
+    }catch(e:any){report(e)}finally{setBusy('')}
   }
-
-  const saveAndExport = async () => {
-    if (!sourceAvailable) {
-      setStatusMsg('Исходное видео проекта удалено после завершения проекта. Повторный рендер невозможен.')
-      return
-    }
-    setBusy(true)
-    setStatusMsg('Сохранение плана и финальный рендеринг MP4 (NVENC + WYSIWYG оформление)...')
-    try {
-      const cid = await persistClipPlan()
-      if (!cid) return
-      const res = await api.renderClip(cid, {
-        aspect: state.aspect,
-        layout: state.layout,
-        split_ratio: state.split_ratio,
-        remove_silence: removeSilence,
-        add_subtitles: addSubtitles,
-        add_zoom: addZoom,
-        add_sfx: state.sfx_style !== 'none',
-        subtitle_preset: state.subtitle_preset,
-        subtitle_scale: state.subtitle_scale,
-        transition: state.transition,
-        sfx_style: state.sfx_style,
-        censor_profanity: censorProfanity,
-        template: state.template,
-        custom_subtitles: buildCustomSubtitles(),
-        overlays: state.overlays,
-        banners: state.banners,
-        cam1_crop: state.cam1_crop,
-        cam2_crop: state.cam2_crop,
-        custom_regions: state.custom_regions,
-        stickers: state.stickers,
-        safe_zone_platform: state.safe_zone_platform,
-        normalize_audio: state.normalize_audio,
-        denoise_audio: state.denoise_audio,
-        volume_gain: state.volume_gain,
-        cut_ranges: state.cut_ranges,
-      })
-      setActiveExportPath(res.clip.export_path || null)
-      setExportRev(Date.now())
-      setQcInfo(res.qc)
-      setPreviewMode('export')
-      setStatusMsg(`Готово! Финальный MP4 (${res.render.encoder}, слоёв: ${res.render.overlays_rendered}) -> ${res.clip.export_path}`)
-      await loadClips(true)
-    } catch (err: any) {
-      setStatusMsg(`Ошибка экспорта: ${err.message}`)
-    } finally {
-      setBusy(false)
-    }
+  const addBanner=(b:any)=>{
+    const nick=manualName.trim()||(b.platform==='twitch'?info.author?.login:'')||
+      cat.profile?.[({twitch:'twitch_nick',youtube:'youtube_channel',telegram:'telegram_channel',tiktok:'tiktok_nick'} as Record<string,string>)[b.platform]]||
+      prompt('Укажите ник или текст для '+b.platform)?.trim()
+    if(!nick)return msg('Добавьте ник или текст баннера.')
+    const existing=d.layers.find(x=>x.kind==='banner'&&x.nick===nick&&cat.banner_presets.find((a:any)=>a.id===x.preset)?.platform===b.platform)
+    if(existing){
+      if(existing.locked)return msg('Сначала разблокируйте баннер на шкале.')
+      update({...existing,preset:b.id,visible:true});select(existing);seek(existing.start)
+      msg('Стиль текущего баннера изменён. Для второй копии нажмите Ctrl+D.')
+    }else insert('banner',{preset:b.id,nick})
   }
-
-  const runQuickAiEdit = async () => {
-    const pid = effectiveProjectId
-    if (!pid || !aiCmd.trim()) return
-    setBusy(true)
-    setStatusMsg('ИИ-монтажёр применяет команду...')
-    try {
-      const r = await api.runAgent(aiCmd.trim(), pid)
-      setStatusMsg(r.reply || 'Команда выполнена.')
-      setAiCmd('')
-      await loadClips()
-    } finally {
-      setBusy(false)
-    }
+  const replaceLine=(line:Line,...items:Line[])=>patch({captions:d.captions.flatMap(x=>x.id===line.id?items:[x])})
+  const addLine=()=>{
+    if(d.captions.some(c=>c.start<=time&&time<c.end))return msg('Это время занято. Выберите паузу или разделите реплику.')
+    const end=Math.min(time+2,d.captions.find(c=>c.start>time)?.start??len)
+    if(end-time<.05)return msg('Выберите более длинную паузу.')
+    const text=prompt('Текст реплики')?.trim()
+    if(text)patch({plan:{...p,add_subtitles:true},captions:[...d.captions,{id:id(),start:time,end,text,words:[]}].sort((a,b)=>a.start-b.start)})
   }
-
-  const subtitleStyles: SubtitleStyleMeta[] = studioCatalog?.subtitle_styles || []
-  const currentSubtitleMeta = useMemo(
-    () => subtitleStyles.find((s) => s.id === state.subtitle_preset) || null,
-    [subtitleStyles, state.subtitle_preset],
-  )
-  const layoutList = studioCatalog?.layouts || []
-  const motionEffects = studioCatalog?.motion_effects || []
-  const bannerPresets = studioCatalog?.banner_presets || []
-
-  const selectedLayer = selectedItem?.kind === 'overlay' ? state.overlays.find((l) => l.id === selectedItem.id) || null : null
-  const selectedBanner = selectedItem?.kind === 'banner' ? state.banners.find((b) => b.id === selectedItem.id) || null : null
-  const selectedSticker = selectedItem?.kind === 'sticker' ? state.stickers.find((s) => s.id === selectedItem.id) || null : null
-
-  const outsideWarning =
-    selectedLayer && state.aspect === '9:16' && state.safe_zone_platform !== 'none'
-      ? isLayerOutsideSafeZone(selectedLayer, state.safe_zone_platform)
-      : false
-
-  // Unified layer list for Layer Panel (highest z_index on top)
-  const unifiedLayers = useMemo(() => {
-    const items: { kind: 'overlay' | 'banner' | 'sticker'; id: string; label: string; z: number; visible: boolean; badge: string }[] = []
-    state.banners.forEach((b) =>
-      items.push({ kind: 'banner', id: b.id, label: `${b.platform.toUpperCase()}: @${b.nick}`, z: b.z_index || 20, visible: b.visible !== false, badge: 'Баннер' }),
-    )
-    state.stickers.forEach((s) =>
-      items.push({ kind: 'sticker', id: s.id, label: s.name || s.sticker_id, z: s.z_index || 25, visible: s.visible !== false, badge: 'Стикер' }),
-    )
-    state.overlays.forEach((o) =>
-      items.push({ kind: 'overlay', id: o.id, label: o.kind === 'image' ? 'PNG Логотип' : (o.text || 'Текст').slice(0, 24), z: o.z_index || 10, visible: o.visible !== false, badge: o.kind === 'image' ? 'PNG' : 'Текст' }),
-    )
-    return items.sort((a, b) => b.z - a.z)
-  }, [state.banners, state.stickers, state.overlays])
-
-  const activeVideoUrl =
-    previewMode === 'source' && sourceAvailable && effectiveProjectId
-      ? projectSourceUrl(effectiveProjectId)
-      : activeClipId && activeExportPath
-        ? `${clipUrl(activeClipId)}/video?rev=${exportRev}`
-        : null
-
-  const isCleanSourceActive = previewMode === 'source' && sourceAvailable && Boolean(effectiveProjectId)
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      {/* Top Toolbar */}
-      <div className="hero-banner" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <div className="page-title">Редактор клипа & Визуальное оформление</div>
-            <span
-              data-testid="unsaved-indicator"
-              className="badge"
-              style={{
-                background: dirty ? 'rgba(245,158,11,0.18)' : 'rgba(16,185,129,0.16)',
-                color: dirty ? '#fbbf24' : '#34d399',
-                borderColor: dirty ? 'rgba(245,158,11,0.5)' : 'rgba(16,185,129,0.45)',
-              }}
-            >
-              {dirty ? '● Несохранённые изменения' : '✓ Сохранено'}
-            </span>
-          </div>
-          <div className="page-sub">
-            Изменения макета, субтитров, баннеров и стикеров видны сразу поверх видео. Нажмите «Применить и отрендерить MP4» для финального экспорта.
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          <button className="btn" disabled={!undoStack.length} onClick={undo} title="Отменить">↶ Отменить</button>
-          <button className="btn" disabled={!redoStack.length} onClick={redo} title="Повторить">↷ Повторить</button>
-          <button className="btn" disabled={busy || saving} onClick={resetStyling}>↺ Сбросить</button>
-          <button className="btn" disabled={busy || saving} onClick={() => saveAsTemplate(true)}>★ Шаблон</button>
-          <button className="btn" disabled={busy || saving} onClick={saveChangesOnly} data-testid="btn-save-clip">
-            {saving ? 'Сохранение...' : '💾 Сохранить'}
-          </button>
-          <button className="btn primary" disabled={busy || saving || !sourceAvailable} onClick={saveAndExport} data-testid="btn-render-clip">
-            {busy ? 'Рендеринг MP4...' : '▶ Применить и отрендерить MP4'}
-          </button>
-        </div>
-      </div>
-
-      {!sourceAvailable && activeClipId && (
-        <div className="card" style={{ padding: '10px 14px', fontSize: 12, color: '#fbbf24', borderColor: 'rgba(245,158,11,0.45)' }}>
-          Исходное видео проекта удалено (проект завершён или находится в архиве). Показан готовый MP4 со встроенным оформлением — повторный рендер недоступен без исходника.
-        </div>
-      )}
-
-      {statusMsg && <div className="card" style={{ padding: '10px 14px', fontSize: 12, color: 'var(--platinum)' }}>{statusMsg}</div>}
-      {qcInfo && (
-        <div className={`badge ${qcInfo.ok ? 'ok' : ''}`} style={{ alignSelf: 'flex-start' }}>
-          QC: {qcInfo.ok ? `OK · ${qcInfo.probe?.width}x${qcInfo.probe?.height} · ${qcInfo.mean_volume_db} dB · bt709` : (qcInfo.issues || []).join('; ')}
-        </div>
-      )}
-
-      <div className="grid-2" style={{ gridTemplateColumns: 'minmax(340px, 430px) 1fr', alignItems: 'start', gap: 16 }}>
-        {/* Left: STICKY Interactive WYSIWYG Preview Canvas + Compact Layer Panel */}
-        <div style={{ position: 'sticky', top: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
-            {/* Live Preview vs Exported MP4 switcher */}
-            <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', gap: 4 }}>
-                <button
-                  type="button"
-                  className={`btn ${previewMode === 'source' ? 'primary' : ''}`}
-                  disabled={!sourceAvailable}
-                  style={{ fontSize: 11, padding: '4px 8px' }}
-                  onClick={() => setPreviewMode('source')}
-                >
-                  Живой предпросмотр
-                </button>
-                <button
-                  type="button"
-                  className={`btn ${previewMode === 'export' ? 'primary' : ''}`}
-                  disabled={!activeExportPath}
-                  style={{ fontSize: 11, padding: '4px 8px' }}
-                  onClick={() => setPreviewMode('export')}
-                >
-                  Готовый MP4
-                </button>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <select
-                  className="select"
-                  style={{ width: 118, padding: '4px 6px', fontSize: 11 }}
-                  value={state.safe_zone_platform}
-                  onChange={(e) => pushState({ ...state, safe_zone_platform: e.target.value as any })}
-                >
-                  <option value="tiktok">TikTok Zone</option>
-                  <option value="shorts">Shorts Zone</option>
-                  <option value="reels">Reels Zone</option>
-                  <option value="none">Без зон</option>
-                </select>
-                <label style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <input type="checkbox" checked={showSafeZones} onChange={(e) => setShowSafeZones(e.target.checked)} />
-                  Сетка
-                </label>
-              </div>
-            </div>
-
-            <OverlayCanvas
-              videoUrl={activeVideoUrl}
-              isCleanSource={isCleanSourceActive}
-              startTime={state.start_time}
-              endTime={state.end_time}
-              aspect={state.aspect}
-              layout={state.layout}
-              splitRatio={state.split_ratio}
-              cam1Crop={state.cam1_crop}
-              customRegions={state.custom_regions}
-              overlays={state.overlays}
-              banners={state.banners}
-              stickers={state.stickers}
-              selectedItem={selectedItem}
-              onSelectItem={setSelectedItem}
-              onChangeLayer={updateLayer}
-              onChangeBanner={updateBanner}
-              onChangeSticker={updateSticker}
-              safeZonePlatform={state.safe_zone_platform}
-              showSafeZones={showSafeZones}
-              profileTwitch={profile?.twitch_nick}
-              showSubtitles={addSubtitles}
-              subtitlePreset={state.subtitle_preset}
-              subtitleStyleMeta={currentSubtitleMeta}
-              subtitlePreviewText={customSubText.trim() ? customSubText.split('\n')[0] : undefined}
-              subtitleScale={state.subtitle_scale}
-              transcriptSegments={transcriptSegments}
-              hideLiveOverlays={previewMode === 'export'}
-            />
-
-            <div style={{ width: '100%', display: 'flex', gap: 5, flexWrap: 'wrap', justifyContent: 'center' }}>
-              <button className="btn" style={{ fontSize: 11, padding: '5px 8px' }} onClick={() => addTextLayer('twitch', 'Twitch: {twitch}')}>+ Ник</button>
-              <button className="btn" style={{ fontSize: 11, padding: '5px 8px' }} onClick={() => addTextLayer('custom', 'Новый текст')}>+ Текст</button>
-              <button className="btn" style={{ fontSize: 11, padding: '5px 8px' }} onClick={() => addTextLayer('cta', 'Подпишись на стримы!')}>+ Призыв</button>
-              <label className="btn" style={{ fontSize: 11, padding: '5px 8px', cursor: 'pointer' }}>
-                + PNG Лого
-                <input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={uploadImageOverlay} />
-              </label>
-            </div>
-          </div>
-
-          {/* Compact Unified Layers Panel */}
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ fontSize: 13 }}>Слои оформления ({unifiedLayers.length + (addSubtitles ? 1 : 0)})</strong>
-              {selectedItem && (
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <button className="btn" style={{ fontSize: 10, padding: '2px 6px' }} onClick={duplicateSelected}>Дубль</button>
-                  <button className="btn" style={{ fontSize: 10, padding: '2px 6px', color: 'var(--err)' }} onClick={deleteSelected}>Удалить</button>
-                </div>
-              )}
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 165, overflowY: 'auto' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 8px', borderRadius: 6, background: 'rgba(255,255,255,0.03)', fontSize: 11 }}>
-                <span>Aa Субтитры ({currentSubtitleMeta?.label || state.subtitle_preset})</span>
-                <input type="checkbox" checked={addSubtitles} onChange={(e) => { setAddSubtitles(e.target.checked); setDirty(true) }} title="Вкл/выкл субтитры" />
-              </div>
-              {unifiedLayers.map((item) => {
-                const isSel = selectedItem?.kind === item.kind && selectedItem.id === item.id
-                return (
-                  <div
-                    key={`${item.kind}_${item.id}`}
-                    onClick={() => setSelectedItem({ kind: item.kind, id: item.id })}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '4px 8px',
-                      borderRadius: 6,
-                      cursor: 'pointer',
-                      fontSize: 11,
-                      background: isSel ? 'rgba(145,70,255,0.22)' : 'rgba(255,255,255,0.03)',
-                      border: isSel ? '1px solid rgba(145,70,255,0.7)' : '1px solid transparent',
-                    }}
-                  >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      <span className="badge" style={{ fontSize: 9, padding: '1px 4px', marginRight: 5 }}>{item.badge}</span>
-                      {item.label}
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={item.visible}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => {
-                        if (item.kind === 'banner') updateBanner(item.id, { visible: e.target.checked })
-                        else if (item.kind === 'sticker') updateSticker(item.id, { visible: e.target.checked })
-                        else updateLayer(item.id, { visible: e.target.checked })
-                      }}
-                      title="Показать/скрыть слой"
-                    />
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Controls */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* Visual Studio Library (Moved to TOP for immediate access!) */}
-          <VisualStudioLibrary
-            aspect={state.aspect}
-            layout={state.layout}
-            splitRatio={state.split_ratio}
-            subtitlePreset={state.subtitle_preset}
-            banners={state.banners}
-            stickers={state.stickers}
-            onSelectAspect={(a) => pushState({ ...state, aspect: a })}
-            onSelectLayout={(l) => pushState({ ...state, layout: l })}
-            onChangeSplitRatio={(r) => patchState((prev) => ({ ...prev, split_ratio: r }))}
-            onSelectSubtitlePreset={(p) => pushState({ ...state, subtitle_preset: p })}
-            onAddBanner={(b) => {
-              pushState({ ...state, banners: [...state.banners, b] })
-              setSelectedItem({ kind: 'banner', id: b.id })
-              if (sourceAvailable) setPreviewMode('source')
-            }}
-            onUpdateBanners={(bnrs) => pushState({ ...state, banners: bnrs })}
-            onAddSticker={(s) => {
-              pushState({ ...state, stickers: [...state.stickers, s] })
-              setSelectedItem({ kind: 'sticker', id: s.id })
-              if (sourceAvailable) setPreviewMode('source')
-            }}
-            onUpdateStickers={(stks) => pushState({ ...state, stickers: stks })}
-            cam1Crop={state.cam1_crop}
-            cam2Crop={state.cam2_crop}
-            customRegions={state.custom_regions}
-            onChangeCam1Crop={(r) => patchState((prev) => ({ ...prev, cam1_crop: r }))}
-            onChangeCam2Crop={(r) => patchState((prev) => ({ ...prev, cam2_crop: r }))}
-            onChangeCustomRegions={(regs) => patchState((prev) => ({ ...prev, custom_regions: regs }))}
-            onApplyDirectorMode={async (mode) => {
-              try {
-                const res = await api.studioDirectorPlan({
-                  mode,
-                  aspect: state.aspect,
-                  template_id: state.template,
-                  moment: initialMoment || { title: state.title, game: 'auto', moment_category: 'humor' },
-                })
-                if (res?.plan) {
-                  const pl = res.plan
-                  const nick = String(profile?.twitch_nick || 'diinjka').replace(/^@/, '')
-                  pushState({
-                    ...state,
-                    layout: pl.layout_id || state.layout,
-                    subtitle_preset: pl.subtitle_preset || state.subtitle_preset,
-                    transition: pl.transition || 'none',
-                    sfx_style: pl.sfx_style || 'none',
-                    banners: (pl.banners || []).map((b: any, i: number) => normalizeBanner(b, i, nick)),
-                    stickers: (pl.stickers || []).map((s: any, i: number) => normalizeSticker(s, i)),
-                  })
-                  setRemoveSilence(Boolean(pl.remove_silence))
-                  setAddZoom(Boolean(pl.add_zoom))
-                  setStatusMsg(pl.plan_reason || 'AI Director 2.0 применил оформление')
-                }
-              } catch (err: any) {
-                setStatusMsg(err?.message || 'Ошибка AI Director 2.0')
-              }
-            }}
-          />
-
-          {/* Selected Element Inspector (Banner / Sticker / Overlay) */}
-          {(selectedBanner || selectedSticker || selectedLayer) && (
-            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div style={{ fontWeight: 700, fontSize: 14 }}>
-                  {selectedBanner ? `Свойства баннера (${selectedBanner.preset})` : selectedSticker ? `Свойства стикера (${selectedSticker.name || selectedSticker.sticker_id})` : 'Свойства слоя'}
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {outsideWarning && selectedLayer && (
-                    <button className="btn primary" style={{ fontSize: 11, padding: '4px 8px' }} onClick={() => updateLayer(selectedLayer.id, clampToSafeZone(selectedLayer, state.safe_zone_platform))}>
-                      В безопасную зону
-                    </button>
-                  )}
-                  <button
-                    className="btn"
-                    style={{ fontSize: 11, padding: '4px 8px' }}
-                    onClick={() => {
-                      if (selectedBanner) updateBanner(selectedBanner.id, { z_index: (selectedBanner.z_index || 20) + 5 })
-                      else if (selectedSticker) updateSticker(selectedSticker.id, { z_index: (selectedSticker.z_index || 25) + 5 })
-                      else if (selectedLayer) updateLayer(selectedLayer.id, { z_index: (selectedLayer.z_index || 10) + 5 })
-                    }}
-                  >
-                    Слой ↑
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ fontSize: 11, padding: '4px 8px' }}
-                    onClick={() => {
-                      if (selectedBanner) updateBanner(selectedBanner.id, { z_index: Math.max(1, (selectedBanner.z_index || 20) - 5) })
-                      else if (selectedSticker) updateSticker(selectedSticker.id, { z_index: Math.max(1, (selectedSticker.z_index || 25) - 5) })
-                      else if (selectedLayer) updateLayer(selectedLayer.id, { z_index: Math.max(1, (selectedLayer.z_index || 10) - 5) })
-                    }}
-                  >
-                    Слой ↓
-                  </button>
-                  <button className="btn" style={{ fontSize: 11, padding: '4px 8px', color: 'var(--err)' }} onClick={deleteSelected}>Удалить</button>
-                </div>
-              </div>
-
-              {selectedBanner && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div className="grid-3">
-                    <div>
-                      <label className="label">Никнейм</label>
-                      <input className="input" value={selectedBanner.nick} onChange={(e) => updateBanner(selectedBanner.id, { nick: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="label">Стиль баннера</label>
-                      <select className="select" value={selectedBanner.preset} onChange={(e) => {
-                        const bp = bannerPresets.find((x: any) => x.id === e.target.value)
-                        updateBanner(selectedBanner.id, { preset: e.target.value, platform: bp?.platform || selectedBanner.platform })
-                      }}>
-                        {bannerPresets.map((bp: any) => (
-                          <option key={bp.id} value={bp.id}>{bp.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="label">Анимация</label>
-                      <select className="select" value={selectedBanner.animation} onChange={(e) => updateBanner(selectedBanner.id, { animation: e.target.value })}>
-                        <option value="fade_in">Плавное появление</option>
-                        <option value="ease_out_slide">Выезд (Ease-Out)</option>
-                        <option value="spring_pop">Пружинный поп</option>
-                        <option value="none">Без анимации</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div className="grid-4">
-                    <div>
-                      <label className="label">Масштаб ({Math.round(selectedBanner.scale * 100)}%)</label>
-                      <input type="range" min={0.6} max={1.5} step={0.05} value={selectedBanner.scale} onChange={(e) => updateBanner(selectedBanner.id, { scale: Number(e.target.value) })} style={{ width: '100%' }} />
-                    </div>
-                    <div>
-                      <label className="label">Прозрачность ({Math.round(selectedBanner.opacity * 100)}%)</label>
-                      <input type="range" min={0.2} max={1.0} step={0.05} value={selectedBanner.opacity} onChange={(e) => updateBanner(selectedBanner.id, { opacity: Number(e.target.value) })} style={{ width: '100%' }} />
-                    </div>
-                    <div>
-                      <label className="label">Старт (сек)</label>
-                      <input type="number" className="input" step={0.5} min={0} value={selectedBanner.start_sec} onChange={(e) => updateBanner(selectedBanner.id, { timing_mode: 'custom', start_sec: Number(e.target.value) })} />
-                    </div>
-                    <div>
-                      <label className="label">Длительность (сек)</label>
-                      <input type="number" className="input" step={0.5} min={0.5} value={selectedBanner.duration_sec} onChange={(e) => updateBanner(selectedBanner.id, { timing_mode: Number(e.target.value) >= 900 ? 'full' : 'custom', duration_sec: Number(e.target.value) })} />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {selectedSticker && (
-                <div className="grid-4">
-                  <div>
-                    <label className="label">Эффект Motion</label>
-                    <select className="select" value={selectedSticker.effect} onChange={(e) => updateSticker(selectedSticker.id, { effect: e.target.value })}>
-                      {motionEffects.map((ef: any) => (
-                        <option key={ef.id} value={ef.id}>{ef.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="label">Масштаб ({Math.round(selectedSticker.scale * 100)}%)</label>
-                    <input type="range" min={0.4} max={1.6} step={0.05} value={selectedSticker.scale} onChange={(e) => updateSticker(selectedSticker.id, { scale: Number(e.target.value) })} style={{ width: '100%' }} />
-                  </div>
-                  <div>
-                    <label className="label">Прозрачность ({Math.round(selectedSticker.opacity * 100)}%)</label>
-                    <input type="range" min={0.2} max={1.0} step={0.05} value={selectedSticker.opacity} onChange={(e) => updateSticker(selectedSticker.id, { opacity: Number(e.target.value) })} style={{ width: '100%' }} />
-                  </div>
-                  <div>
-                    <label className="label">Старт / Длит. (с)</label>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <input type="number" className="input" step={0.2} min={0} value={selectedSticker.delay} onChange={(e) => updateSticker(selectedSticker.id, { delay: Number(e.target.value) })} />
-                      <input type="number" className="input" step={0.5} min={0.5} value={selectedSticker.duration} onChange={(e) => updateSticker(selectedSticker.id, { duration: Number(e.target.value) })} />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {selectedLayer && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {selectedLayer.kind === 'text' && (
-                    <div className="grid-2">
-                      <div>
-                        <label className="label">Текст надписи</label>
-                        <input className="input" value={selectedLayer.text} onChange={(e) => updateLayer(selectedLayer.id, { text: e.target.value })} />
-                      </div>
-                      <div>
-                        <label className="label">Шрифт</label>
-                        <select className="select" value={selectedLayer.font_family} onChange={(e) => updateLayer(selectedLayer.id, { font_family: e.target.value })}>
-                          {(meta?.fonts || ['Segoe UI', 'Arial', 'Impact']).map((f: string) => (
-                            <option key={f} value={f}>{f}</option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  )}
-                  <div className="grid-4">
-                    {selectedLayer.kind === 'image' ? (
-                      <div>
-                        <label className="label">Ширина лого ({Math.round(selectedLayer.width * 100)}%)</label>
-                        <input type="range" min={0.08} max={0.65} step={0.02} value={selectedLayer.width} onChange={(e) => updateLayer(selectedLayer.id, { width: Number(e.target.value) })} style={{ width: '100%' }} />
-                      </div>
-                    ) : (
-                      <div>
-                        <label className="label">Размер ({selectedLayer.font_size})</label>
-                        <input type="range" min={18} max={84} value={selectedLayer.font_size} onChange={(e) => updateLayer(selectedLayer.id, { font_size: Number(e.target.value) })} style={{ width: '100%' }} />
-                      </div>
-                    )}
-                    <div>
-                      <label className="label">Прозрачность ({Math.round(selectedLayer.opacity * 100)}%)</label>
-                      <input type="range" min={0.1} max={1} step={0.05} value={selectedLayer.opacity} onChange={(e) => updateLayer(selectedLayer.id, { opacity: Number(e.target.value) })} style={{ width: '100%' }} />
-                    </div>
-                    <div>
-                      <label className="label">Обводка ({selectedLayer.stroke_width}px)</label>
-                      <input type="range" min={0} max={10} value={selectedLayer.stroke_width} onChange={(e) => updateLayer(selectedLayer.id, { stroke_width: Number(e.target.value) })} style={{ width: '100%' }} />
-                    </div>
-                    <div>
-                      <label className="label">Поворот ({selectedLayer.rotation}°)</label>
-                      <input type="range" min={-30} max={30} value={selectedLayer.rotation} onChange={(e) => updateLayer(selectedLayer.id, { rotation: Number(e.target.value) })} style={{ width: '100%' }} />
-                    </div>
-                  </div>
-                  <div className="grid-4">
-                    <div>
-                      <label className="label">Цвет текста</label>
-                      <input type="color" className="input" style={{ height: 34, padding: 2 }} value={selectedLayer.color} onChange={(e) => updateLayer(selectedLayer.id, { color: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="label">Цвет обводки</label>
-                      <input type="color" className="input" style={{ height: 34, padding: 2 }} value={selectedLayer.stroke_color} onChange={(e) => updateLayer(selectedLayer.id, { stroke_color: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="label">Цвет фона</label>
-                      <input type="color" className="input" style={{ height: 34, padding: 2 }} value={selectedLayer.bg_color} onChange={(e) => updateLayer(selectedLayer.id, { bg_color: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="label">Скругление ({selectedLayer.bg_radius})</label>
-                      <input type="range" min={0} max={32} value={selectedLayer.bg_radius} onChange={(e) => updateLayer(selectedLayer.id, { bg_radius: Number(e.target.value) })} style={{ width: '100%' }} />
-                    </div>
-                  </div>
-                  <div className="grid-3">
-                    <div>
-                      <label className="label">Анимация</label>
-                      <select className="select" value={selectedLayer.animation} onChange={(e) => updateLayer(selectedLayer.id, { animation: e.target.value })}>
-                        {Object.entries(meta?.animations || { fade_in: 'Плавное появление' }).map(([k, v]) => (
-                          <option key={k} value={k}>{String(v)}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="label">Режим показа</label>
-                      <select className="select" value={selectedLayer.timing_mode} onChange={(e) => updateLayer(selectedLayer.id, { timing_mode: e.target.value })}>
-                        {Object.entries(meta?.timing_modes || { full: 'Весь клип' }).map(([k, v]) => (
-                          <option key={k} value={k}>{String(v)}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="label">Выравнивание</label>
-                      <select className="select" value={selectedLayer.align} onChange={(e) => updateLayer(selectedLayer.id, { align: e.target.value as any })}>
-                        <option value="left">По левому краю</option>
-                        <option value="center">По центру</option>
-                        <option value="right">По правому краю</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12 }}>
-                    <label><input type="checkbox" checked={selectedLayer.bg_enabled} onChange={(e) => updateLayer(selectedLayer.id, { bg_enabled: e.target.checked })} /> Фон</label>
-                    <label><input type="checkbox" checked={selectedLayer.shadow_enabled} onChange={(e) => updateLayer(selectedLayer.id, { shadow_enabled: e.target.checked })} /> Тень</label>
-                    <label><input type="checkbox" checked={selectedLayer.glow_enabled} onChange={(e) => updateLayer(selectedLayer.id, { glow_enabled: e.target.checked })} /> Свечение</label>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Clip basics & Template */}
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="grid-2">
-              <div>
-                <label className="label">Название клипа</label>
-                <input className="input" value={state.title} onChange={(e) => patchState((prev) => ({ ...prev, title: e.target.value }))} />
-              </div>
-              <div>
-                <label className="label">Применить шаблон</label>
-                <select className="select" value={state.template} onChange={(e) => applyTemplate(e.target.value)}>
-                  {templates.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid-4">
-              <div>
-                <label className="label">Начало (сек)</label>
-                <input className="input" type="number" step="0.5" value={state.start_time} onChange={(e) => pushState({ ...state, start_time: Number(e.target.value) })} />
-              </div>
-              <div>
-                <label className="label">Конец (сек)</label>
-                <input className="input" type="number" step="0.5" value={state.end_time} onChange={(e) => pushState({ ...state, end_time: Number(e.target.value) })} />
-              </div>
-              <div>
-                <label className="label">Формат</label>
-                <select className="select" value={state.aspect} onChange={(e) => pushState({ ...state, aspect: e.target.value as any })}>
-                  <option value="9:16">9:16</option>
-                  <option value="16:9">16:9</option>
-                  <option value="1:1">1:1</option>
-                  <option value="4:5">4:5</option>
-                </select>
-              </div>
-              <div>
-                <label className="label">Макет (9)</label>
-                <select className="select" value={state.layout} onChange={(e) => pushState({ ...state, layout: e.target.value })}>
-                  {(layoutList.length ? layoutList : [
-                    { id: 'blur_backdrop', name: 'Blur Backdrop' },
-                    { id: 'fit_16_9', name: 'Fit 16:9' },
-                    { id: 'fullscreen', name: 'Fullscreen' },
-                    { id: 'top_cam', name: 'Top Cam' },
-                  ]).map((l: any) => (
-                    <option key={l.id} value={l.id}>{l.name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Cut unwanted fragment */}
-            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-              <div style={{ width: 110 }}>
-                <label className="label">Вырезать с (с)</label>
-                <input className="input" type="number" step="0.5" value={cutStart} onChange={(e) => setCutStart(Number(e.target.value))} />
-              </div>
-              <div style={{ width: 110 }}>
-                <label className="label">по (с)</label>
-                <input className="input" type="number" step="0.5" value={cutEnd} onChange={(e) => setCutEnd(Number(e.target.value))} />
-              </div>
-              <button
-                className="btn"
-                style={{ fontSize: 12 }}
-                onClick={() => {
-                  if (cutEnd > cutStart) pushState({ ...state, cut_ranges: [...state.cut_ranges, [cutStart, cutEnd]] })
-                }}
-              >
-                ✂ Вырезать фрагмент
-              </button>
-              {state.cut_ranges.map((c, idx) => (
-                <span key={idx} className="badge" style={{ cursor: 'pointer' }} onClick={() => pushState({ ...state, cut_ranges: state.cut_ranges.filter((_, i) => i !== idx) })}>
-                  Вырез {c[0]}–{c[1]}с ×
-                </span>
-              ))}
-            </div>
-          </div>
-
-          {/* Subtitles, Audio & Effects */}
-          <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="grid-4">
-              <div>
-                <label className="label">Стиль субтитров (12+)</label>
-                <select className="select" value={state.subtitle_preset} onChange={(e) => pushState({ ...state, subtitle_preset: e.target.value })}>
-                  {(subtitleStyles.length ? subtitleStyles : [
-                    { id: 'active_word_pill', label: 'Active Pill Purple (Pro)' },
-                    { id: 'viral_white_yellow', label: 'Viral White + Yellow' },
-                    { id: 'competitor_clean_bold', label: 'Clean Bold' },
-                  ]).map((st) => (
-                    <option key={st.id} value={st.id}>{st.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="label">Размер субтитров ({Math.round(state.subtitle_scale * 100)}%)</label>
-                <input type="range" min={0.75} max={1.55} step={0.05} value={state.subtitle_scale} onChange={(e) => patchState((prev) => ({ ...prev, subtitle_scale: Number(e.target.value) }))} style={{ width: '100%' }} />
-              </div>
-              <div>
-                <label className="label">Переход</label>
-                <select className="select" value={state.transition} onChange={(e) => pushState({ ...state, transition: e.target.value })}>
-                  <option value="none">Нет</option>
-                  <option value="fade">Fade</option>
-                </select>
-              </div>
-              <div>
-                <label className="label">SFX</label>
-                <select className="select" value={state.sfx_style} onChange={(e) => pushState({ ...state, sfx_style: e.target.value })}>
-                  <option value="none">Без SFX</option>
-                  <option value="whoosh">Whoosh</option>
-                  <option value="pop">Pop</option>
-                  <option value="impact">Impact</option>
-                  <option value="riser">Riser</option>
-                  <option value="ding">Ding</option>
-                </select>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12, alignItems: 'center' }}>
-              <label><input type="checkbox" checked={addSubtitles} onChange={(e) => { setAddSubtitles(e.target.checked); setDirty(true) }} /> Субтитры</label>
-              <label><input type="checkbox" checked={removeSilence} onChange={(e) => { setRemoveSilence(e.target.checked); setDirty(true) }} /> Удалять паузы</label>
-              <label><input type="checkbox" checked={addZoom} onChange={(e) => { setAddZoom(e.target.checked); setDirty(true) }} /> Динамический зум</label>
-              <label><input type="checkbox" checked={censorProfanity} onChange={(e) => { setCensorProfanity(e.target.checked); setDirty(true) }} /> Цензура мата</label>
-              <label><input type="checkbox" checked={state.normalize_audio} onChange={(e) => patchState((prev) => ({ ...prev, normalize_audio: e.target.checked }))} /> Нормализация звука</label>
-              <label><input type="checkbox" checked={state.denoise_audio} onChange={(e) => patchState((prev) => ({ ...prev, denoise_audio: e.target.checked }))} /> Шумоподавление</label>
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                Громкость: {Math.round(state.volume_gain * 100)}%
-                <input type="range" min={0.4} max={2.0} step={0.1} value={state.volume_gain} onChange={(e) => patchState((prev) => ({ ...prev, volume_gain: Number(e.target.value) }))} style={{ width: 80 }} />
-              </span>
-            </div>
-
-            <div>
-              <label className="label">Ручная правка текста субтитров (необязательно, по строкам)</label>
-              <textarea className="textarea" rows={2} value={customSubText} onChange={(e) => { setCustomSubText(e.target.value); setDirty(true) }} placeholder="Оставьте пустым для автоматических субтитров Whisper с пословной подсветкой" />
-            </div>
-
-            {/* Inline AI Re-edit bar */}
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="input"
-                placeholder="Команда ИИ-монтажёру: например «Сделай субтитры крупнее и добавь мой ник Twitch»"
-                value={aiCmd}
-                onChange={(e) => setAiCmd(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && runQuickAiEdit()}
-              />
-              <button className="btn" disabled={busy || !aiCmd.trim()} onClick={runQuickAiEdit}>
-                Повторный монтаж ИИ
-              </button>
-            </div>
-          </div>
-
-          {clips.length > 0 && (
-            <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, color: 'var(--muted)' }}>Клипы проекта:</span>
-              {clips.map((c) => (
-                <button
-                  key={c.id}
-                  className={`btn ${c.id === activeClipId ? 'primary' : ''}`}
-                  style={{ fontSize: 11, padding: '5px 9px' }}
-                  onClick={() => applyClipToEditor(c, sourceAvailable)}
-                >
-                  {c.title.slice(0, 26)}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
+  async function director(text:string){
+    if(/баннер|twitch/i.test(text)){addBanner(cat.banner_presets.find((b:any)=>b.id==='twitch_purple_white'));return}
+    if(/провер/i.test(text))return run('check')
+    if(/кадр|камер/i.test(text))return d.locked?msg('Композиция зафиксирована.'):run('camera')
+    if(!/субтит|титр|динами|спокой|оформ|улучш/i.test(text))return msg('Уточните действие. Можно изменить темп, подобрать титры или добавить Twitch-баннер.')
+    try{
+      const r=await api.studioDirectorPlan({category:info.category||'dialogue',has_webcam:!!p.cam1_crop,aspect:p.aspect,mode:'auto'})
+      if(current.current!==d)return
+      const calm=/спокой/i.test(text)||['story','sad','heartfelt'].includes(info.category)
+      const dynamic=/динами/i.test(text)&&!calm
+      const suggestion:Partial<Plan>={}
+      if(!d.manual.includes('subtitle_preset')&&r.plan.subtitle_preset)suggestion.subtitle_preset=r.plan.subtitle_preset
+      if(!d.manual.includes('add_subtitles')&&d.captions.length)suggestion.add_subtitles=true
+      if(!/титр/i.test(text)){
+        if(!d.locked&&!d.manual.includes('layout'))suggestion.layout=p.cam1_crop&&p.aspect==='9:16'?'top_cam':p.aspect==='9:16'?'blur_backdrop':'fit_16_9'
+        if(!d.manual.includes('transition'))suggestion.transition=dynamic?'none':'fade'
+        if(!d.locked&&!d.manual.includes('framing'))suggestion.framing={...still,enable_dynamic_pan:dynamic&&!p.cam1_crop}
+      }
+      patch({plan:{...p,...suggestion}});msg('Применены локальные рекомендации. Ручные настройки сохранены.')
+    }catch(e:any){report(e)}
+  }
+  const substyle=(key:string,value:any)=>patch({caption_style:{...d.caption_style,[key]:value}})
+  const sub=cat.subtitle_styles.find((s:any)=>s.id===p.subtitle_preset)
+  const [cutA,setA]=useState(0),[cutB,setB]=useState(Math.min(1,len/2))
+  const [stickers,setStickers]=useState<any[]>(cat.stickers)
+  const [tpl,setTpl]=useState(templates)
+  const [logoBusy,setLogoBusy]=useState(false)
+  const upload=async(f:File,logo=false)=>{
+    setLogoBusy(true)
+    try{
+      if(logo){
+        const r=await api.uploadAsset(f)
+        if(current.current===d)insert('image',{image_path:r.path,x:.1,y:.14,width:.18})
+        else msg('Монтаж изменился. Повторите добавление логотипа.')
+      }else{
+        const r=await api.uploadSticker(f)
+        const s={...r.sticker,id:'custom_'+r.sticker.id}
+        info.assets[s.id]=s.asset_path
+        setStickers([s,...stickers])
+      }
+    }catch(e:any){report(e)}finally{setLogoBusy(false)}
+  }
+  const exportUrl=clipUrl(cid)+'/video?v='+rev
+  return <section className="studio2">
+    <header className="row">
+      <button onClick={()=>{if(window.dispatchEvent(new Event('studio-leave',{cancelable:true})))onBack()}}>← Нарезки</button>
+      <input value={d.title} aria-label="Название нарезки" onChange={e=>patch({title:e.target.value})}/>
+      <button disabled={!past.length||!!busy} onClick={undo} title="Отменить Ctrl+Z">↶</button>
+      <button disabled={!future.length||!!busy} onClick={redo} title="Повторить Ctrl+Y">↷</button>
+      <button disabled={saving||!!busy} onClick={()=>void save(true).catch(report)}>{saving?'Сохранение…':dirty?'● Сохранить':'Сохранено'}</button>
+      <button onClick={()=>switchTool('AI Director')}>AI Director</button>
+      <button disabled={!!busy} onClick={()=>run('preview')}>Контрольный MP4</button>
+      <button disabled={!!busy} className="primary" onClick={()=>run('render')}>Экспорт</button>
+    </header>
+    <div className="row studio-note">
+      <button aria-pressed={!mode} onClick={()=>setMode('')}>Живой монтаж</button>
+      {hasExport&&<button aria-pressed={mode===exportUrl} onClick={()=>setMode(exportUrl)}>Последний MP4</button>}
+      {mode===exportUrl&&<button onClick={()=>api.fileAction(cid,'export').catch(report)}>Сохранить копию…</button>}
+      {mode.includes('/proof/')&&<strong>Контрольная версия</strong>}
+      <small>{d.base_kind==='baked'?'Монтаж поверх MP4. Встроенное оформление и обрезку исходного кадра отменить нельзя.':'Чистый фрагмент · '+(info.size/1048576).toFixed(1)+' МиБ'}</small>
+      <button onClick={()=>setPanel(!panel)}>{panel?'Скрыть':'Показать'} свойства</button>
     </div>
-  )
+    {(busy||message)&&<div className="row notice" role="status">{busy||message}{!busy&&<button onClick={()=>msg('')}>Закрыть</button>}</div>}
+    <fieldset disabled={!!busy} className="studio-work">
+    <div className="studio-mid">
+      <nav className={collapsed?'fold':''}><button onClick={()=>fold(!collapsed)}>{collapsed?'☰':'Свернуть'}</button>
+        {!collapsed&&tools.map(t=><button key={t} aria-pressed={t===tool&&!l} onClick={()=>{switchTool(t);setMode('')}}>{t}</button>)}
+      </nav>
+      {mode?<video className="proof" src={mode} controls onError={()=>msg('MP4 недоступен. Вернитесь в живой монтаж.')}/>:
+        <StudioMonitor ref={transport} doc={d} info={info} src={studio+cid+'/video'} time={time}
+          select={select} update={update} active={selected} onTime={setTime} error={msg} style={sub}/>}
+      {panel&&<aside className="inspector">
+        <h3>{l?names[l.kind]:tool}</h3>
+        {mode&&<p>Показан MP4. При изменении документа откроется живой монтаж.</p>}
+        {l?<><div className="row">
+          <button onClick={()=>update({...l,locked:!l.locked})}>{l.locked?'Разблокировать':'Закрепить'}</button>
+          <button disabled={l.locked} onClick={()=>update({...l,visible:!l.visible})}>{l.visible?'Скрыть':'Показать'}</button>
+          <button onClick={()=>{setMode('');seek(l.start)}}>К началу слоя</button>
+        </div><fieldset disabled={l.locked}>
+          {l.kind==='banner'&&<>
+            <label>Ник<input value={l.nick||''} onChange={e=>update({...l,nick:e.target.value})}/></label>
+            <label>Текст вместо ника<input value={l.custom_text||''} onChange={e=>update({...l,custom_text:e.target.value})}/></label>
+            <label>Цвет текста<input type="color" value={l.text_color||'#ffffff'} onChange={e=>update({...l,text_color:e.target.value})}/></label>
+            <label>Фон<input type="color" value={l.bg_color||'#9146ff'} onChange={e=>update({...l,bg_color:e.target.value})}/></label>
+          </>}
+          {l.kind==='text'&&<><textarea value={l.text} onChange={e=>update({...l,text:e.target.value})}/>
+            <input type="color" value={l.color||'#ffffff'} onChange={e=>update({...l,color:e.target.value})}/></>}
+          {range('Масштаб',l.scale,.65,1.5,v=>update({...l,scale:v}))}
+          {range('Непрозрачность',l.opacity,.05,1,v=>update({...l,opacity:v}))}
+          {range('По горизонтали',l.x,0,1,v=>update({...l,x:v}))}
+          {range('По вертикали',l.y,0,1,v=>update({...l,y:v}))}
+          <label>Начало и конец, с</label><div className="row">{num(l.start,v=>update({...l,start:v}))}{num(l.end,v=>update({...l,end:v}))}</div>
+          <label>Порядок {num(l.z_index,v=>update({...l,z_index:Math.round(v)}))}</label>
+          <label>Анимация<select value={l.animation} onChange={e=>update({...l,animation:e.target.value})}>
+            {(l.kind==='sticker'?cat.motion_effects.map((m:any)=>m.id):l.kind==='banner'?['none','fade_in','ease_out_slide','spring_pop']:
+              ['none','fade_in','fade_out','slide_up','slide_left','bounce']).map((v:string)=><option key={v} value={v}>{({none:'Нет',fade_in:'Плавное появление',ease_out_slide:'Выезд',spring_pop:'Пружина',fade_out:'Затухание'} as Record<string,string>)[v]||v}</option>)}
+          </select></label>
+          <div className="row"><button onClick={duplicate}>Дублировать</button><button className="danger" onClick={remove}>Удалить</button></div>
+        </fieldset><button onClick={()=>switchTool(tool)}>Назад к инструменту</button></>:<>
+        {tool==='Монтаж'&&<>
+          <label>Формат<select value={p.aspect} onChange={e=>frame({aspect:e.target.value,layout:e.target.value==='9:16'&&p.cam1_crop?'top_cam':'fit_16_9'})}>
+            {cat.export_formats.map((f:any)=><option key={f.id} value={f.id}>{f.label}</option>)}</select></label>
+          <p>Обрезка · {stamp(len)}</p>
+          <div className="row"><button onClick={()=>attempt(()=>commit(cut(d,0,time)))}>Начать здесь</button>
+            <button onClick={()=>attempt(()=>commit(cut(d,time,len)))}>Закончить здесь</button></div>
+          <details><summary>Вырезать отрывок</summary>
+            {num(cutA,setA)}{num(cutB,setB)}<button onClick={()=>attempt(()=>commit(cut(d,cutA,cutB)))}>Вырезать</button></details>
+          <label>Зоны интерфейса<select value={d.safe_zone} onChange={e=>patch({safe_zone:e.target.value})}>
+            <option value="tiktok">TikTok</option><option value="shorts">Shorts</option><option value="reels">Reels</option><option value="none">Нет</option></select></label>
+          <button onClick={()=>run('check')}>Проверить перед экспортом</button>
+        </>}
+        {tool==='Кадрирование'&&<>
+          <label><input type="checkbox" checked={d.locked} onChange={e=>patch({locked:e.target.checked,plan:{...p,framing:still}})}/> Зафиксировать композицию</label>
+          <fieldset disabled={d.locked}>
+          <div className="row"><button onClick={()=>run('camera')}>Найти камеру</button>
+            <button aria-pressed={d.framing_mode==='stable'} onClick={()=>frame({add_zoom:false},'stable')}>Стабильное</button>
+            <button aria-pressed={d.framing_mode==='auto'} onClick={()=>frame({framing:{...still,enable_dynamic_pan:true,enable_dynamic_composition:p.aspect==='9:16'&&!p.cam1_crop}},'auto')}>Авто</button></div>
+          <label>Ручной макет<select value={p.layout} onChange={e=>frame({layout:e.target.value,add_zoom:false})}>
+            {cat.layouts.map((s:any)=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+          {p.layout.includes('cam')||p.layout==='fixed_split'||p.layout==='freeform'?<>
+            {!p.cam1_crop&&<p>Обведите камеру в области исходника. Для экспорта с камерой нужна подтверждённая область.</p>}
+            {p.layout!=='circle_cam'&&p.layout!=='freeform'&&range('Верхняя часть',p.split_ratio||.33,.25,p.layout==='dual_cam'?.55:.65,v=>frame({split_ratio:v}))}
+            <FreeformLayoutEditor aspect={p.aspect} layout={p.layout} cam1Crop={p.cam1_crop||fallback}
+              cam2Crop={p.cam2_crop||fallback} regions={p.custom_regions}
+              onChangeCam1Crop={r=>frame({cam1_crop:r})} onChangeCam2Crop={r=>frame({cam2_crop:r})}
+              onChangeRegions={regs=>frame({custom_regions:regs.map(({id,x,y,w,h,fit})=>({id,x,y,w,h,fit:fit||'contain'}))})}/>
+          </>:null}
+          <details><summary>Область игры</summary>
+            {['x','y','w','h'].map((k,i)=>{
+              const crop=p.game_crop||{x:0,y:0,w:1,h:1}
+              return <div key={k}>{range(['Слева','Сверху','Ширина','Высота'][i],crop[k],i<2?0:.21,1-crop[['w','h','x','y'][i]],v=>frame({game_crop:{...crop,[k]:v}}))}</div>
+            })}
+            <button onClick={()=>frame({game_crop:null,game_zoom:1})}>Сбросить область</button></details>
+          </fieldset></>}
+        {tool==='Баннеры'&&<>
+          <input placeholder={info.author?.login||'Ник или текст'} value={manualName} onChange={e=>setName(e.target.value)}/>
+          <label>Добавить логотип PNG<input type="file" accept="image/png" disabled={logoBusy} onChange={e=>{if(e.target.files?.[0])void upload(e.target.files[0],true)}}/></label>
+          <div className="presets">{cat.banner_presets.map((b:any)=><button key={b.id} onClick={()=>addBanner(b)}>
+            <img loading="lazy" src={'/api/studio/banners/preview/'+b.id+'?nick='+encodeURIComponent(manualName||b.platform)} alt={b.platform}/>
+            {b.name||b.label||b.platform}</button>)}</div></>}
+        {tool==='Текст'&&<button onClick={()=>insert('text',{text:'Ваш текст',x:.12,y:.42,width:.6,font_size:52,bg_enabled:true})}>Добавить текст</button>}
+        {tool==='Стикеры'&&<>
+          <input type="file" accept=".png,.jpeg,.jpg,.gif,.webp" disabled={logoBusy} onChange={e=>{if(e.target.files?.[0])void upload(e.target.files[0])}}/>
+          <div className="presets">{stickers.map((s:any)=><button key={s.id} onClick={()=>insert('sticker',{preset:s.id,animation:s.default_effect||'pop',start:time>=len-.2?0:time,end:time>=len-.2?len:Math.min(len,time+4)})}>
+            <img loading="lazy" src={s.asset_path?mediaUrl(s.asset_path):'/api/studio/stickers/preview/'+s.id} alt=""/>{s.name}</button>)}</div></>}
+        {tool==='Субтитры'&&<>
+          <label><input type="checkbox" checked={p.add_subtitles} onChange={e=>plan({add_subtitles:e.target.checked})}/> Показывать субтитры</label>
+          <select value={p.subtitle_preset} onChange={e=>{
+            const enable=p.add_subtitles||confirm('Субтитры выключены. Включить их сейчас?')
+            plan({subtitle_preset:e.target.value,add_subtitles:enable})
+          }}>{cat.subtitle_styles.map((s:any)=><option key={s.id} value={s.id}>{s.label}</option>)}</select>
+          {range('Размер',p.subtitle_scale,.65,1.5,v=>plan({subtitle_scale:v}))}
+          {range('От нижнего края',p.bottom??.265,.24,.65,v=>plan({bottom:v}))}
+          <details><summary>Шрифт и цвет</summary>
+            <select value={d.caption_style.font||''} onChange={e=>substyle('font',e.target.value||null)}>
+              <option value="">Из стиля</option>{['Arial','Segoe UI','Tahoma','Verdana'].map(f=><option key={f}>{f}</option>)}</select>
+            <input aria-label="Цвет" type="color" value={d.caption_style.color||'#ffffff'} onChange={e=>substyle('color',e.target.value)}/>
+            {range('Обводка',d.caption_style.outline??3,0,12,v=>substyle('outline',v),1)}
+            {range('Тень',d.caption_style.shadow??2,0,10,v=>substyle('shadow',v),1)}
+            <label><input type="checkbox" checked={!!d.caption_style.background} onChange={e=>substyle('background',e.target.checked)}/> Подложка</label>
+            <label><input type="checkbox" checked={d.censor} onChange={e=>patch({censor:e.target.checked})}/> Цензура при экспорте</label>
+          </details>
+          {!d.captions.length&&<p>Нет реплик. Распознайте речь из этого фрагмента или введите текст.</p>}
+          <button onClick={()=>{if(!d.captions.length||confirm('Заменить реплики результатом локального распознавания?'))void run('speech')}}>Распознать речь</button>
+          <button onClick={addLine}>Новая реплика здесь</button>
+          {d.captions.map((c,i)=><div className="line" key={c.id}>
+            <button onClick={()=>seek(c.start)}>{stamp(c.start)} – {stamp(c.end)}</button>
+            <textarea value={c.text} onChange={e=>{
+              const text=e.target.value,tokens=text.trim().split(/\s+/)
+              replaceLine(c,{...c,text,words:tokens.length===c.words.length?c.words.map((w,j)=>({...w,word:tokens[j]})):[]})
+            }}/>
+            <div className="row">{num(c.start,v=>replaceLine(c,{...c,start:v,words:c.words.map(w=>({...w,start:Math.max(v,w.start)})).filter(w=>w.start<w.end)}))}
+              {num(c.end,v=>replaceLine(c,{...c,end:v,words:c.words.map(w=>({...w,end:Math.min(v,w.end)})).filter(w=>w.start<w.end)}))}</div>
+            <div className="row"><button onClick={()=>attempt(()=>replaceLine(c,...splitLine(c,time)))}>Разделить</button>
+              {i<d.captions.length-1&&<button onClick={()=>{
+                const next=d.captions[i+1]
+                const merged={...c,end:next.end,text:c.text+' '+next.text,words:c.words.length&&next.words.length?[...c.words,...next.words]:[]}
+                patch({captions:[...d.captions.slice(0,i),merged,...d.captions.slice(i+2)]})
+              }}>Склеить</button>}
+              <button onClick={()=>replaceLine(c)}>Удалить</button></div>
+          </div>)}</>}
+        {tool==='Эффекты'&&<>
+          <label><input type="checkbox" checked={p.transition==='fade'} onChange={e=>plan({transition:e.target.checked?'fade':'none'})}/> Плавное появление и затухание</label>
+          {p.layout==='fullscreen'?<label><input type="checkbox" checked={p.add_zoom} onChange={e=>plan({add_zoom:e.target.checked})}/> Приблизить на 5%</label>:
+            <p>Зум доступен в макете «На весь экран».</p>}
+          <button onClick={()=>run('preview')}>Посмотреть с эффектами</button></>}
+        {tool==='Звук'&&<>
+          {range('Громкость',p.mix.volume_gain,.1,2,v=>mix({volume_gain:v}))}
+          <label><input type="checkbox" checked={p.mix.normalize_audio} onChange={e=>mix({normalize_audio:e.target.checked})}/> Выровнять громкость</label>
+          <label><input type="checkbox" checked={p.mix.denoise_audio} onChange={e=>mix({denoise_audio:e.target.checked})}/> Снизить шум</label>
+          <h4>Звуковые акценты</h4>
+          {p.mix.cues.map((c,i)=><div key={i} className="row">{c.style}{num(c.at,v=>mix({cues:p.mix.cues.map(a=>a===c?{...a,at:v}:a)}))}
+            <button onClick={()=>mix({cues:p.mix.cues.filter(a=>a!==c)})}>Убрать</button></div>)}
+          {['whoosh','pop','impact','riser','ding'].map(style=><button key={style} disabled={p.mix.cues.length>=16||time>=len}
+            onClick={()=>mix({cues:[...p.mix.cues,{at:time,style}]})}>+ {style}</button>)}</>}
+        {tool==='Шаблоны'&&<>
+          <button onClick={async()=>{
+            const name=prompt('Имя шаблона формата, титров и звука')?.trim()
+            if(!name)return
+            try{
+              const r=await api.saveTemplate({name,aspect:p.aspect,layout:p.layout,subtitle_preset:p.subtitle_preset,
+                subtitle_scale:p.subtitle_scale,transition:p.transition,add_zoom:p.add_zoom,safe_zone_platform:d.safe_zone,
+                normalize_audio:p.mix.normalize_audio,denoise_audio:p.mix.denoise_audio,overlays:[]} as any)
+              setTpl([...tpl,r.template])
+            }catch(e:any){report(e)}
+          }}>Сохранить настройки как шаблон</button>
+          {tpl.map(t=><button key={t.id} onClick={()=>patch({...d,safe_zone:t.safe_zone_platform||d.safe_zone,
+            plan:{...p,aspect:t.aspect,layout:d.locked?p.layout:t.layout,subtitle_preset:t.subtitle_preset,subtitle_scale:t.subtitle_scale??1,
+              transition:t.transition==='fade'?'fade':'none',mix:{...p.mix,normalize_audio:t.normalize_audio!==false,denoise_audio:!!t.denoise_audio}}})}>
+            {t.name}</button>)}</>}
+        {tool==='AI Director'&&<>
+          <p>Локальные рекомендации для текущей нарезки</p>
+          <form onSubmit={e=>{e.preventDefault();void director(command)}}><textarea placeholder="Например, сделай монтаж спокойнее" value={command} onChange={e=>setCommand(e.target.value)}/>
+            <button>Применить</button></form>
+          {['Оформить автоматически','Добавить Twitch-баннер','Подобрать субтитры','Исправить кадрирование','Сделать динамичнее','Сделать спокойнее','Проверить нарезку'].map(t=>
+            <button key={t} onClick={()=>director(t)}>{t}</button>)}</>}
+        </>}
+      </aside>}
+    </div>
+    {!mode&&<StudioTimeline cid={cid} doc={d} time={time} active={selected} origin={info.origin}
+      seek={seek} tool={switchTool} select={select} update={update} split={split}/>}
+    </fieldset>
+  </section>
 }

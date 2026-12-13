@@ -273,7 +273,7 @@ def _timing_window(layer: dict[str, Any], clip_dur: float) -> tuple[str, float, 
     """Return (ffmpeg_enable_expr, start_t, end_t)."""
     mode = str(layer.get("timing_mode", "full"))
     start_s = max(0.0, float(layer.get("start_sec", 0.0)))
-    dur_s = max(0.4, float(layer.get("duration_sec", 4.0)))
+    dur_s = max(0.01 if layer.get("exact_interval") else 0.4, float(layer.get("duration_sec", 4.0)))
     period_s = max(dur_s + 0.5, float(layer.get("period_sec", 10.0)))
 
     if mode == "start_only":
@@ -317,9 +317,9 @@ def build_overlay_ffmpeg_plan(
     chains: list[str] = []
     cur_label = in_video_label
     inp_idx = first_input_idx
-    ov_counter = 0
+    ov_counter = first_input_idx
 
-    for idx, layer in enumerate(ordered):
+    for idx, layer in enumerate(ordered, first_input_idx):
         kind = str(layer.get("kind", "text"))
         anim = str(layer.get("animation", "fade_in"))
         enable_expr, t_start, t_end = _timing_window(layer, clip_dur)

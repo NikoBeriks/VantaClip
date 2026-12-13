@@ -657,6 +657,7 @@ def generate_word_highlight_ass(
     layout_id: str | None = None,
     game_zoom: float = 1.0,
     position_bottom: float | None = None,
+    studio_style: dict | None = None,
 ) -> Path:
     """Create a pixel-measured, zero-jitter, frame-accurate word-highlight ASS subtitle file.
 
@@ -672,6 +673,15 @@ def generate_word_highlight_ass(
     b_style = int(style_cfg["border_style"])
     outline = int(style_cfg["outline"])
     shadow = int(style_cfg["shadow"])
+    if studio_style:
+        if studio_style.get("outline") is not None:
+            outline = studio_style["outline"]
+        if studio_style.get("shadow") is not None:
+            shadow = studio_style["shadow"]
+        if studio_style.get("background") is not None:
+            b_style = 3 if studio_style["background"] else 1
+            if b_style == 3:
+                o_col = "&H70000000"
     uppercase = bool(style_cfg.get("uppercase", False))
 
     bottom_r = safe_bottom_ratio if safe_bottom_ratio is not None else 0.24

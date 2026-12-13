@@ -464,6 +464,8 @@ gateway.install(app)
 app.include_router(clipmaster_router)
 app.include_router(playback_router)
 app.include_router(library_router)
+from . import studio
+app.include_router(studio.router)
 
 
 def native_control(action, jid):
@@ -938,7 +940,9 @@ def intelligence_status_ep() -> dict[str, Any]:
 @app.post("/api/clips")
 def save_clip_ep(req: ClipSaveRequest) -> dict[str, Any]:
     existing = store.get_clip(req.clip_id) if req.clip_id else None
-    if any(k.startswith("native_") for k in req.timeline):
+    if existing and existing["timeline"].get("editor_document"):
+        raise HTTPException(409, "Сохраните изменения через VANTA Studio 2.0")
+    if any(k.startswith("native_") or k in ("editor_document","base_kind","studio_backup") for k in req.timeline):
         raise HTTPException(409, "Reserved native_ timeline keys cannot be written directly")
     warnings: list[str] = []
     if existing and existing["timeline"].get("native_version"):
@@ -993,6 +997,9 @@ def render_clip_ep(clip_id: str, req: RenderRequest) -> dict[str, Any]:
     clip = store.get_clip(clip_id)
     if not clip:
         raise HTTPException(404, "Clip not found")
+    if clip["timeline"].get("editor_document"):
+        with studio.errors():
+            return studio.render(app.state.gateway.api,clip_id,editing.version(clip))
     proj = store.get_project(clip["project_id"])
     if not proj or not proj.get("video_path") or not Path(proj["video_path"]).is_file():
         raise HTTPException(

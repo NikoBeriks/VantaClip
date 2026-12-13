@@ -68,7 +68,10 @@ export function App() {
           <button
             key={id}
             className={`nav-btn ${tab === id ? 'active' : ''}`}
-            onClick={() => {setClipFilter(null); setTab(id)}}
+            onClick={() => {
+              if(tab==='editor' && id!==tab && !window.dispatchEvent(new Event('studio-leave',{cancelable:true})))return
+              setClipFilter(null); setTab(id)
+            }}
           >
             <span style={{ opacity: 0.85, width: 16, textAlign: 'center' }}>{icon}</span>
             <span>{label}</span>
@@ -129,7 +132,7 @@ export function App() {
           />
         )}
         {tab === 'editor' && (
-          <MultiTrackStudio projectId={projectId} initialMoment={studioMoment} initialClip={studioClip} />
+          <MultiTrackStudio projectId={projectId} initialMoment={studioMoment} initialClip={studioClip} onBack={()=>setTab('clips')} />
         )}
         {tab === 'branding' && <BrandingStudio />}
         {tab === 'templates' && <TemplatesManager />}
