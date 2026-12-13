@@ -154,9 +154,20 @@ def _build_multimodal_batch_ranking_prompt(
     data = dict(game=str(game_hint)[:48], candidates=compact_cands)
     for width in (150, 88, 52, 28):
         for row in compact_cands:
-            row["evidence"] = [dict(e, text=e["text"][:width]) for e in row["evidence"]]
+            row["evidence"] = [dict(e, text=e["text"] if len(e["text"]) <= width else
+                                     e["text"][:width//2]+"…"+e["text"][-width//2:]) for e in row["evidence"]]
+            if width <= 88:
+                row["evidence"] = [{k: v for k, v in e.items() if k != "words"} for e in row["evidence"]]
+            if width <= 52:
+                row["context"] = {k: v for k, v in row["context"].items() if k != "topics"}
         if len(json.dumps(data, ensure_ascii=False).encode()) <= 30500:
             break
+    if len(json.dumps(data, ensure_ascii=False).encode()) > 30500:
+        # Keep the entire batch, compress repeated keys, leave IDs intact.
+        system_payload["evidence_columns"] = ["id", "kind", "start", "end", "text", "speaker"]
+        for row in compact_cands:
+            row["columns"] = [[e.get(k) for k in system_payload["evidence_columns"]] for e in row["evidence"]]
+            row["evidence"] = [{"id": e["id"]} for e in row["evidence"]]
     return [{"role": "system", "content": "JSON only. " + json.dumps(system_payload, ensure_ascii=False)},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}]
 
@@ -236,8 +247,7 @@ def _build_clipmaster_plan_for_candidate(
     direction = candidate.get("director") or semantics.director([category], preferences)
     calm = direction["style"] == "calm"
     accent = round(candidate.get("accent_sec", lo_ms/1000)*1000)-lo_ms
-    has_accent = 500 <= accent <= total_ms-2000 and bool(candidate.get("beats", {}).keys() &
-                                                        {"reaction", "turn", "resolution"})
+    has_accent = 500 <= accent <= total_ms-2000 and bool(candidate.get("accent_id"))
     webcam_present = webcam_status == "present" and cam1_crop is not None
     layout = _choose_professional_layout(aspect, webcam_present, category)
 
@@ -647,6 +657,11 @@ def _pipeline(
                 ai_mode_used = "local_deterministic"
         evaluated = []
         for candidate in candidates:
+            if not evaluations:
+                candidate.pop("image_seen", None)
+                candidate.pop("audio_seen", None)
+                candidate.pop("audio_range", None)
+                candidate["evidence"] = [e for e in candidate["evidence"] if e["kind"] != "image"]
             item, rejection = semantics.finalize(candidate, evaluations.get(candidate["cand_id"]), preferences)
             if item and categories and not set(item["categories"]).intersection(categories):
                 rejection = "Вне выбранных категорий"
@@ -709,7 +724,8 @@ def _pipeline(
             if not target:
                 # A silent candidate must carry measured frame evidence to satisfy HLT-02.
                 lo,hi = cand["start"],cand["end"]
-                if not any(lo<=r["start"]<r["end"]<=hi and 0<len(r.get("text") or "")<=256 for r in tr_segments):
+                if not any(0<len(x.get("text") or "")<=256
+                           for r in tr_segments if lo <= r["start"] < r["end"] <= hi for x in cm.caption_phrases(r)):
                     observed = media.events(proj,dict(start=lo,seconds=hi-lo,limit=50,offset=0),
                                             {"scene","visual","ocr","face","game"})
                     if not any(lo<=e["start"]<e["end"]<=hi for e in observed.get("items",[])):
@@ -957,7 +973,8 @@ def _pipeline(
 
     stage_timings["edit_render_qc_ms"] = round((time.monotonic() - t0) * 1000)
     total_ms = round((time.monotonic() - t_start) * 1000)
-    report("done", 1.0, f"ClipMaster завершён: {len(clips_out)} клипов готово")
+    review = sum(c["status"] == "needs_review" for c in clips_out)
+    report("done", 1.0, f"Обработано {len(clips_out)} · требуют проверки {review}")
 
     return {
         "run_id": run_id,
@@ -978,6 +995,7 @@ def _pipeline(
         "total_duration_ms": total_ms,
         "errors": errors,
         "local_rejections": cp["local_rejections"],
+        "needs_review": review,
         "empty_reason": None if clips_out else "Нет самодостаточных моментов с подтверждённым смыслом и завершением.",
-        "status": "completed" if clips_out else "no_candidates",
+        "status": "needs_review" if review else "completed" if clips_out else "no_candidates",
     }

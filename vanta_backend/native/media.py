@@ -252,7 +252,8 @@ def evidence(p, name, a):
 def speech(p, a, words):
     segs = load(p, "transcript.json", {}).get("segments", [])
     items = (w for s in segs for w in s.get("words") or []) if words else iter(segs)
-    rows = [pick(item, "start end word text") for item in items
+    fields = "start end word text words" if a.get("_phrase_words") and not words else "start end word text"
+    rows = [pick(item, fields) for item in items
             if item["end"] > a["start"] and item["start"] < a["start"] + a["seconds"]]
     return page(rows, a) if rows else {"state": "unavailable"}
 

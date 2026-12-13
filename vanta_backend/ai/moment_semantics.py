@@ -1,6 +1,7 @@
 """ClipMaster's bounded semantic pass. Times here are absolute source seconds."""
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from functools import lru_cache
 import re
 
 CATEGORIES = ("story", "funny", "sad", "heartfelt", "dialogue", "epic", "emotional", "unexpected", "insight")
@@ -45,9 +46,10 @@ REASONS = dict(story="Есть завязка и развитие рассказ
 TOKEN = re.compile(r"[а-яёa-z0-9]+", re.I)
 
 
+@lru_cache(maxsize=256)
 def tags(text):
     text = text.casefold().replace("ё", "е")
-    return {k for k, p in MATCH.items() if p.search(text)}
+    return frozenset(k for k, p in MATCH.items() if p.search(text))
 
 
 def duration_band(seconds):
@@ -121,7 +123,7 @@ def _local(rows, evidence, beats, flags):
     words = TOKEN.findall(" ".join(r["text"] for r in rows).casefold())
     unique = len(set(words))
     story = "setup" in beats
-    closed = story and "resolution" in beats and beats["setup"] != beats["resolution"]
+    closed = story and "resolution" in beats and int(beats["setup"][1:]) < int(beats["resolution"][1:])
     dialogue = "question" in flags and len(rows) > 1 and "?" not in rows[-1]["text"]
     emotional = flags & {"sad", "heartfelt", "emotional"}
     twist = "turn" in flags
@@ -143,7 +145,7 @@ def _local(rows, evidence, beats, flags):
     reason = None
     if not dense or not cats or not value:
         reason = "Недостаточно смысловых признаков, рутина или повтор"
-    if story and not closed or not complete or len(rows) < 2:
+    if (story and not closed) or not complete or len(rows) < 2:
         reason = "Не подтверждены завязка и завершение мысли"
     if "routine" in flags and not (closed or emotional or "funny" in flags or "epic" in flags or "insight" in flags):
         reason = "Рутинные игровые действия"
@@ -168,6 +170,13 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
 
     def offer(lo, hi, seed=None, narrative=False):
         a, b = max(0, lo-.18), min(duration, hi+.38)
+        # Padding must not pull the next unrelated sentence into the story.
+        k = bisect_left(starts, hi)
+        if k < len(rows):
+            b = min(b, starts[k])
+        k = bisect_left(starts, lo)
+        if k and rows[k-1]["end"] <= lo:
+            a = max(a, rows[k-1]["end"])
         i = bisect_left(starts, a)
         while i and rows[i-1]["end"] > a:
             i -= 1
@@ -177,7 +186,7 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
             b = rows[j-1]["end"]
             j = bisect_left(starts, b)
         a, b = round(a, 3), round(b, 3)
-        if b-a < 1 or b-a > 300 or (a, b) in pool or j-i > 192:
+        if b-a < 1 or b-a > 300 or ((a, b) in pool and not narrative) or j-i > 192:
             return
         part = rows[i:j]
         nearby = events[bisect_left(times, a):bisect_left(times, b)]
@@ -185,6 +194,9 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
         if not evidence:
             return
         cats, axes, rejection = _local(part, evidence, beats, flags)
+        if (not narrative and any(y-x > 12 for x, y in pauses)
+                and not any(e["kind"] in {"ocr", "game"} for e in evidence)):
+            rejection = "Длинная пауза без подтверждённого события"
         if rejection:
             dropped[rejection] += 1
         score = weighted(axes, cats, b-a, preferences)
@@ -196,6 +208,8 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
                        open_story="setup" in beats and "resolution" not in beats, sampled=sampled)
         hint = min(3, len({e["kind"] for e in evidence} - {"asr"}))
         priority = score + 5*narrative + hint - 25*bool(rejection)
+        if not part and {"ocr", "game"}.intersection(e["kind"] for e in evidence):
+            priority += 25  # Seek visual verification, never qualify on OCR alone.
         if categories and set(categories).intersection(cats):
             priority += 100
         item = dict(start=a, end=b, score=score, cm_score=score, categories=cats, axes=axes, evidence=evidence,
@@ -293,6 +307,7 @@ def valid_evaluation(item, ev):
     ids = {e["id"] for e in item["evidence"]}
     return bool(isinstance(cats, list) and 1 <= len(cats) <= 5 and all(k in CATEGORIES for k in cats)
                 and isinstance(refs, list) and 1 <= len(refs) <= 6 and all(type(k) is str and k in ids for k in refs)
+                and len(set(refs)) == len(refs)
                 and isinstance(scores, list) and len(scores) == len(AXES)
                 and all(v is None or type(v) is int and 0 <= v <= 4 for v in scores)
                 and all(isinstance(ev.get(k), str) and ev[k].strip() for k in ("reason", "title")))
@@ -331,13 +346,16 @@ def finalize(item, ev, preferences):
     else:
         cited = facts
         title, reason = speech[0]["text"][:60], REASONS[cats[0]]
+        if "story" in cats:
+            reason += " и развязка"
+        reason += f" · {speech[0]['start']:.1f}–{speech[-1]['end']:.1f} с"
     if min(axes[k] or 0 for k in ("meaning", "standalone", "ending", "integrity")) < 2:
         return None, "Недостаточно смысла или контекста"
     if max(axes[k] or 0 for k in ("humor", "emotion", "surprise", "originality", "integrity", "meaning")) < 3:
         return None, "Нет выраженной смысловой ценности"
-    focus = beats.get("turn") or beats.get("resolution") or beats.get("reaction")
-    key = next((e for e in cited if e["id"] == focus), cited[-1])
     ids = [e["id"] for e in cited]
+    focus = next((beats[k] for k in ("turn", "resolution", "reaction") if beats.get(k) in ids), None)
+    key = next((e for e in cited if e["id"] == focus), cited[-1])
     proofs = {}
     for axis, value in axes.items():
         if value is None:
@@ -360,7 +378,7 @@ def finalize(item, ev, preferences):
     c.update(title=title, category=cats[0], moment_category=cats[0], categories=cats,
              axes=axes, axis_evidence=proofs, reason=reason, explanation=reason, reasons=[reason],
              score=score, cm_score=score, confidence=confidence, director=decision,
-             accent_sec=key["start"], analysis_version="2.0", origin="model" if ev else "local")
+             accent_id=focus, accent_sec=key["start"], analysis_version="2.0", origin="model" if ev else "local")
     return c, None
 
 

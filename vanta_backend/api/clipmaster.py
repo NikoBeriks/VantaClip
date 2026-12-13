@@ -214,7 +214,10 @@ def schedule_auto(svc, job_id):
             check_cancelled(cancel_ev)
             cp["clipmaster_result"] = result
             count = len(result["clips"])
-            message = ("Готово" if body.auto_render else "Планы созданы") + f" · {count} · {result['ai_mode']}"
+            review = result.get("needs_review", 0)
+            message = ("Готово" if body.auto_render else "Планы созданы") + f" · {count-review} · {result['ai_mode']}"
+            if review:
+                message += f" · Требуют проверки {review}"
             if not count and result.get("empty_reason"):
                 message += " · " + result["empty_reason"]
             if result["errors"]:

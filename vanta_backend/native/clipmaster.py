@@ -84,6 +84,30 @@ def source_stamp(project, roots):
     return digest([project["id"], str(path), st.st_ino, st.st_size, st.st_mtime_ns])
 
 
+def caption_phrases(row):
+    """Split long ASR only on real, ordered word times and an exact token match."""
+    text, words = row.get("text") or "", row.get("words") or []
+    if len(text) <= 128 or not words:
+        return [row]
+    chunks, current = [], []
+    last = row["start"]
+    for word in words:
+        token = str(word.get("word", "")).strip()
+        if not token or len(token) > 128 or not last <= word["start"] < word["end"] <= row["end"]:
+            return [row]
+        if current and len(" ".join([*current, token])) > 96:
+            chunks.append(dict(start=start, end=last, text=" ".join(current)))
+            current = []
+        if not current:
+            start = word["start"]
+        current.append(token)
+        last = word["end"]
+    chunks.append(dict(start=start, end=last, text=" ".join(current)))
+    if "".join(text.split()) != "".join("".join(c["text"].split()) for c in chunks):
+        return [row]
+    return chunks
+
+
 def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
     from .service import clean
     p = service.store.get_project(sel["project_id"])
@@ -117,7 +141,7 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
     lo = sel["start_ms"]
     hi = min(length, desktop_end_ms or lo + sel["seconds"] * 1000)
     require(lo < hi, "source_range_conflict")
-    window = dict(start=lo/1000, seconds=(hi-lo)/1000, offset=0, limit=192)
+    window = dict(start=lo/1000, seconds=(hi-lo)/1000, offset=0, limit=192, _phrase_words=True)
     records, missing, truncated, speech_bounds = [], [], [], []
 
     def record(kind, a, b, text, confidence):
@@ -146,7 +170,10 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
         if page.get("total", 0) > limit:
             truncated.append(kind)
         for row in page.get("items", [])[:limit]:
-            if kind == "chat":
+            if kind == "asr":
+                for phrase in caption_phrases(row):
+                    record(kind, phrase["start"], phrase["end"], phrase.get("text"), 0)
+            elif kind == "chat":
                 t = row["offset_sec"]
                 record(kind, t, t+.001, row.get("text"), 0)
             else:
