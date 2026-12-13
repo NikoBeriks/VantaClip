@@ -26,6 +26,13 @@ def test_interleaved_and_dedup():
     assert len(kept)==2 and tail not in kept
 
 
+def test_dense_300_seconds():
+    rows=[(10,11,"В детстве мы потеряли билеты на поезд.")]
+    rows.extend((t,t+.9,f"Потом спрашивали проводника в вагоне номер {t}.") for t in range(11,308))
+    rows.extend([(308,309,"И тут оказалось что они в ботинке!"),(309,310,"В итоге уехали домой все вместе.")])
+    assert any(c["start"]==10 and c["end"]==310 for c in accepted(rows))
+
+
 def test_exact_300_seconds():
     rows=[(10,14,"В детстве мы потеряли билеты на поезд.")]
     rows.extend((t,t+6,f"Потом спрашивали проводника в вагоне номер {t}.") for t in range(16,292,12))

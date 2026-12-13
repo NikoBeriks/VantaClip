@@ -29,9 +29,11 @@ def test_duration_invalidated_by_file_change(tmp_path,monkeypatch):
     calls = []
     def probe(path):
         calls.append(path)
-        return dict(duration=len(calls))
+        return dict(duration=len(calls), width=1920, height=1080, acodec='aac')
     monkeypatch.setattr(studio.media,"probe_media",probe)
     file.write_bytes(b"a")
+    assert studio.fragments.verify(file,1)["duration"] == 1
     assert studio.duration(file) == studio.duration(file) == 1
+    assert len(calls) == 1
     file.write_bytes(b"bb")
     assert studio.duration(file) == 2

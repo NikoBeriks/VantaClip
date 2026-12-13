@@ -49,6 +49,16 @@ def scene(tmp_path, monkeypatch):
     return SimpleNamespace(**locals())
 
 
+def test_desktop_dense_transcript_keeps_last_boundary_without_widening_mcp(scene):
+    rows = [dict(start=n*.01,end=(n+1)*.01,text=f"Слово {n}") for n in range(300)]
+    (scene.folder / "transcript.json").write_text(json.dumps({"segments": rows}))
+    with pytest.raises(Fault, match="HLT-06"):
+        cm.context(scene.svc, scene.sel)
+    packet = cm.context(scene.svc, scene.sel, desktop_end_ms=3000)
+    assert len(packet["speech_bounds"]) == 300
+    assert packet["evidence"][-1]["source_out_ms"] == 3000
+
+
 def test_store_and_dependency_closure(tmp_path, monkeypatch):
     assert len(TOOLS) == 78
     assert len(cm.skill()["modules"]) == 12

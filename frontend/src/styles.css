@@ -562,4 +562,4 @@ html[data-motion=off] *,html[data-motion=off] *::before,html[data-motion=off] *:
   .sidebar-footer { padding-top:8px; }
 }
 .project-cover input { color-scheme:dark; cursor:pointer; }
-.project-cover { display:grid; place-items:center; color:var(--muted); }
+.project-cover { display:grid; grid-template: minmax(0,1fr) / minmax(0,1fr); place-items:center; color:var(--muted); }

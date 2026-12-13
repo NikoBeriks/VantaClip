@@ -1,5 +1,6 @@
 """Full-frame Studio media. Only server-owned paths, never cache or render work files."""
 import os
+from functools import lru_cache
 import re
 import shutil
 import threading
@@ -37,8 +38,18 @@ def find(clip):
     return None
 
 
+@lru_cache(maxsize=128)
+def _probe(path, size, modified, identity):
+    return media.probe_media(path)
+
+
+def metadata(path):
+    stat = path.stat()
+    return dict(_probe(path, stat.st_size, stat.st_mtime_ns, stat.st_ino))
+
+
 def verify(path, length):
-    info = media.probe_media(path)
+    info = metadata(path)
     require(info["width"] and info["height"] and info["acodec"] and
             abs(info["duration"] - length) <= .35, "fragment_invalid",
             "Не удалось проверить длительность, видео или звук фрагмента")

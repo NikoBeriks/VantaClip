@@ -74,6 +74,8 @@ namespace VantaClipsSetup
                 BackColor = Color.FromArgb(30, 36, 48),
                 ForeColor = Color.White
             };
+            txtDir.ReadOnly = true;
+            btnBrowse.Enabled = false;
             btnBrowse.Click += (s, e) =>
             {
                 using (var dlg = new FolderBrowserDialog { SelectedPath = txtDir.Text })
@@ -212,6 +214,9 @@ namespace VantaClipsSetup
             var testDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST");
             if (!String.Equals(Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar), testDir, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Сборку TEST можно установить только в отдельную папку " + testDir);
+            foreach (var dir in new[] { testDir, Path.Combine(testDir, "data") })
+                if (Directory.Exists(dir) && (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("Для TEST нужна отдельная папка без перенаправления.");
             Directory.CreateDirectory(installDir);
 
             installDir = Path.GetFullPath(installDir);

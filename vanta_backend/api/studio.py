@@ -1,6 +1,5 @@
 """Desktop-only Studio transport. File identities are resolved exclusively by the server."""
 from contextlib import contextmanager
-from functools import lru_cache
 import io
 import json
 from pathlib import Path
@@ -76,14 +75,8 @@ def execute(g, fn, *args):
     return g.api._EXECUTOR.submit(work).result()
 
 
-@lru_cache(maxsize=128)
-def _duration(path, size, modified, identity):
-    return media.probe_media(path)["duration"]
-
-
 def duration(path):
-    stat = path.stat()
-    return _duration(path, stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    return fragments.metadata(path)["duration"]
 
 
 def target(store, cid, expected=None):

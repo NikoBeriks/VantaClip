@@ -141,6 +141,10 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
     lo = sel["start_ms"]
     hi = min(length, desktop_end_ms or lo + sel["seconds"] * 1000)
     require(lo < hi, "source_range_conflict")
+    from ..ai.moment_semantics import MAX_DESKTOP_SEGMENTS, preference_profile
+    # Only the internal desktop worker supplies an exact end. MCP keeps its
+    # original packet budget and fails closed on truncated speech.
+    speech_limit = MAX_DESKTOP_SEGMENTS if desktop_end_ms is not None else 192
     window = dict(start=lo/1000, seconds=(hi-lo)/1000, offset=0, limit=192, _phrase_words=True)
     records, missing, truncated, speech_bounds = [], [], [], []
 
@@ -152,10 +156,10 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
         else:
             truncated.append(kind)
 
-    for name, kind, limit in [("get_transcript", "asr", 192), ("get_audio_events", "audio", 8),
+    for name, kind, limit in [("get_transcript", "asr", speech_limit), ("get_audio_events", "audio", 8),
                               ("get_visual_events", "frame", 8), ("get_chat_events", "chat", 6)]:
         try:
-            page = media.evidence(p, name, window)
+            page = media.evidence(p, name, dict(window, limit=speech_limit) if kind == "asr" else window)
         except Fault as exc:
             if exc.code != "unavailable":
                 raise
@@ -163,7 +167,7 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
         if kind == "asr":
             speech_bounds = [[round(row["start"]*1000), round(row["end"]*1000)]
                              for row in page.get("items", [])]
-            if page.get("total", 0) > window["limit"]:
+            if page.get("total", 0) > speech_limit:
                 require(sel["operation"] != "plan", "HLT-06", "Use a shorter window to preserve speech boundaries")
         if not page.get("items"):
             missing.append(kind)
@@ -181,7 +185,6 @@ def context(service, sel, *, desktop_source=None, desktop_end_ms=None):
                        row.get("confidence", 0))
     moments = [clean(media.pick(m, "start end game title moment_category categories reason confidence director beats")) for m in p["moments"]
                if m["start"]*1000 < hi and m["end"]*1000 > lo][:8]
-    from ..ai.moment_semantics import preference_profile
     preferences = preference_profile(service.store.list_clip_feedback())
     features = {}
     if sel["comedy"] and sel["operation"] != "qc":

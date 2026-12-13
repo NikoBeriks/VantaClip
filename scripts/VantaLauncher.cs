@@ -169,19 +169,12 @@ namespace VantaClipsLauncher
 
             string appDir = AppDomain.CurrentDomain.BaseDirectory;
             string vantaPy = Path.Combine(appDir, "vanta.py");
-            // Determine data dir: portable if portable.flag or local vanta_data exists, else %LOCALAPPDATA%\VANTA Clips\data
-            string dataDir = Environment.GetEnvironmentVariable("VANTA_DATA_DIR");
-            if (string.IsNullOrWhiteSpace(dataDir))
-            {
-                if (File.Exists(Path.Combine(appDir, "portable.flag")) || Directory.Exists(Path.Combine(appDir, "vanta_data")))
-                {
-                    dataDir = Path.Combine(appDir, "vanta_data");
-                }
-                else
-                {
-                    dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST", "data");
-                }
-            }
+            // TEST must never inherit the working release's library from the parent shell.
+            string dataDir = File.Exists(Path.Combine(appDir, "portable.flag"))
+                ? Path.Combine(appDir, "vanta_data")
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VANTA Clips 2 TEST", "data");
+            if (Directory.Exists(dataDir) && (File.GetAttributes(dataDir) & FileAttributes.ReparsePoint) != 0)
+                return 35;
             Directory.CreateDirectory(dataDir);
 
             string extraArgs = string.Join(" ", args);

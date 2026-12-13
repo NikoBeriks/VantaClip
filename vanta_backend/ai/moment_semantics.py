@@ -4,6 +4,7 @@ from collections import Counter
 from functools import lru_cache
 import re
 
+MAX_DESKTOP_SEGMENTS = 1200  # 300 seconds, up to four ASR segments per second
 CATEGORIES = ("story", "funny", "sad", "heartfelt", "dialogue", "epic", "emotional", "unexpected", "insight")
 AXES = ("meaning", "humor", "emotion", "integrity", "surprise", "originality", "standalone",
         "retention", "reaction", "visual", "opening", "climax", "ending", "editability")
@@ -219,7 +220,7 @@ def discover(segments, events, seeds, duration, limit, preferences, check, categ
             b = rows[j-1]["end"]
             j = bisect_left(starts, b)
         a, b = round(a, 3), round(b, 3)
-        if b-a < 1 or b-a > 300 or ((a, b) in pool and not narrative) or j-i > 192:
+        if b-a < 1 or b-a > 300 or ((a, b) in pool and not narrative) or j-i > MAX_DESKTOP_SEGMENTS:
             return
         part = rows[i:j]
         nearby = events[bisect_left(times, a):bisect_left(times, b)]
