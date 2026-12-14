@@ -36,8 +36,8 @@
 
 ```toml
 [mcp_servers.vanta_clips]
-command = 'C:\Users\Рахим\AppData\Local\Programs\Python\Python314\python.exe'
-args = ['-E', 'C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\vanta_mcp.py', 'C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\vanta_data']
+command = '<USER_HOME>\AppData\Local\Programs\Python\Python314\python.exe'
+args = ['-E', '<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\vanta_mcp.py', '<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\vanta_data']
 startup_timeout_sec = 75
 ```
 
@@ -47,8 +47,8 @@ startup_timeout_sec = 75
 {
   "mcpServers": {
     "vanta_clips": {
-      "command": "C:\\Users\\Рахим\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
-      "args": ["-E", "C:\\Users\\Рахим\\.gemini\\antigravity\\scratch\\vanta-clips\\vanta_mcp.py", "C:\\Users\\Рахим\\.gemini\\antigravity\\scratch\\vanta-clips\\vanta_data"]
+      "command": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
+      "args": ["-E", "C:\\Users\\<USER>\\.gemini\\antigravity\\scratch\\vanta-clips\\vanta_mcp.py", "C:\\Users\\<USER>\\.gemini\\antigravity\\scratch\\vanta-clips\\vanta_data"]
     }
   }
 }
@@ -58,13 +58,13 @@ startup_timeout_sec = 75
 
 ```toml
 [mcp_servers.vanta_clips]
-command = 'C:\Users\Рахим\AppData\Local\Programs\Python\Python314\python.exe'
-args = ['-E', 'C:\Users\Рахим\AppData\Local\VANTA Clips\vanta_mcp.py', 'C:\Users\Рахим\AppData\Local\VANTA Clips\data']
+command = '<USER_HOME>\AppData\Local\Programs\Python\Python314\python.exe'
+args = ['-E', '<USER_HOME>\AppData\Local\VANTA Clips\vanta_mcp.py', '<USER_HOME>\AppData\Local\VANTA Clips\data']
 startup_timeout_sec = 75
 ```
 
 ```json
-{"mcpServers":{"vanta_clips":{"command":"C:\\Users\\Рахим\\AppData\\Local\\Programs\\Python\\Python314\\python.exe","args":["-E","C:\\Users\\Рахим\\AppData\\Local\\VANTA Clips\\vanta_mcp.py","C:\\Users\\Рахим\\AppData\\Local\\VANTA Clips\\data"]}}}
+{"mcpServers":{"vanta_clips":{"command":"C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python314\\python.exe","args":["-E","C:\\Users\\<USER>\\AppData\\Local\\VANTA Clips\\vanta_mcp.py","C:\\Users\\<USER>\\AppData\\Local\\VANTA Clips\\data"]}}}
 ```
 
 Примеры предполагают найденный системный Python и стандартные каталоги. Установка зависимостей в нём не подтверждена. При venv, отличающемся installDir или portable.flag выбрать записи из окна соответствующей копии. Для portable данные по умолчанию лежат в vanta_data рядом с launcher. В Antigravity использовать редактор конфигурации конкретного клиента, для CLI официальный путь `~/.gemini/config/mcp_config.json`. Глобальные файлы не редактировались.

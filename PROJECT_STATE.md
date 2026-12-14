@@ -2,8 +2,8 @@
 
 **12 декабря 2026. Релиз VANTA Clips 1.2.0 завершён, установлен и проверен.**
 - **Ветки и тег:** `qa/vanta-1.2-acceptance` (`0747f6a`) слита в `feature/vanta-1.2-native-mcp` и `master`; создан релизный тег `v1.2.0`. Предыдущая стабильная контрольная точка `v1.1.2` (`e637a55`) сохранена в истории Git.
-- **Установленное приложение:** `C:\Users\Рахим\AppData\Local\VANTA Clips` (`VANTA-Clips.exe` PE `1.2.0.0`, реестр `1.2.0`, изолированное `.venv` с `mcp==2.3.0`, глобальный Python не изменялся — `mcp==1.30.0`).
-- **Резервная копия 1.1.2:** `C:\Users\Рахим\AppData\Local\VANTA_Clips_Backup_20261212_150833` (49 файлов, SHA-256 `manifest.json`, `SQLite integrity_check=ok`, откат через `scripts/backup_and_rollback.ps1 -Action Rollback`).
+- **Установленное приложение:** `<USER_HOME>\AppData\Local\VANTA Clips` (`VANTA-Clips.exe` PE `1.2.0.0`, реестр `1.2.0`, изолированное `.venv` с `mcp==2.3.0`, глобальный Python не изменялся — `mcp==1.30.0`).
+- **Резервная копия 1.1.2:** `<USER_HOME>\AppData\Local\VANTA_Clips_Backup_20261212_150833` (49 файлов, SHA-256 `manifest.json`, `SQLite integrity_check=ok`, откат через `scripts/backup_and_rollback.ps1 -Action Rollback`).
 - **Сохранность данных:** сохранены все 7 проектов (включая legacy `vod_2953980180_full`), 8 клипов, кэш, профиль стримера, шаблоны, настройки и `secrets.dpapi` (подтверждено по SHA-256 и `PRAGMA integrity_check=ok`).
 - **MCP-конфигурации и раздельные права:** `~/.gemini/config/mcp_config.json` (Antigravity — 78 инструментов) и `~/.codex/config.toml` (Codex — 37 Read-инструментов) переключены на постоянную установку с раздельными DPAPI-токенами (`VANTA_MCP_CLIENT_TOKEN`), без ссылок на QA-worktree/Temp. Проверены запуск `VANTA-Clips.exe`, CUDA (`1`), NVENC (`h264_nvenc`/`hevc_nvenc`), раздельные права и живое STDIO-подключение к установленной 1.2.0.
 - **Доказательства приёмки:** [MCP_ACCEPTANCE_REPORT.md](MCP_ACCEPTANCE_REPORT.md), 3 готовых клипа в QA-worktree (`qa_clips/`) и сам QA-worktree сохранены до отдельного подтверждения пользователя. Дизайн MONO, Design Lab и ClipMaster не изменялись.

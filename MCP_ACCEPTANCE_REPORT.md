@@ -1,12 +1,12 @@
 # VANTA Clips 1.2 — Независимый отчёт о технической приёмке MCP
 
 - **Дата приёмки:** 12 декабря 2026
-- **Ветка приёмки (изолированный worktree):** `qa/vanta-1.2-acceptance` (`C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips-qa`)
+- **Ветка приёмки (изолированный worktree):** `qa/vanta-1.2-acceptance` (`<USER_HOME>\.gemini\antigravity\scratch\vanta-clips-qa`)
 - **Базовая ветка разработки:** `feature/vanta-1.2-native-mcp` (`5a8c138` код, `33700d4` документация)
 - **Стабильный эталон:** `master` / `v1.1.2` (`e637a55`) — не изменялся
 - **Коммит с исправлениями приёмки:** `771ad66` (`fix(mcp): unify Studio/AI Director/MCP editing plan, fix Windows 8.3 paths, CUDA venv DLLs, NVENC env, and add 78-tool acceptance tests`)
 - **Окружение приёмки:** Windows 11 x64 | NVIDIA GeForce GTX 1660 SUPER (6144 MiB VRAM, driver 610.88) | 16 GB RAM | Python 3.14.4 (изолированное `.venv`) | `mcp==2.3.0`, `mcp-types==2.3.0` | FFmpeg 9.0.2 (`h264_nvenc` + `libx264`) | Node/Vite 6.4.6
-- **Изолированный каталог данных:** `C:\Users\Рахим\AppData\Local\Temp\VANTA QA Кириллица` (пробелы + кириллица; рабочие данные пользователя и установленная VANTA 1.1.2 не затрагивались)
+- **Изолированный каталог данных:** `<USER_HOME>\AppData\Local\Temp\VANTA QA Кириллица` (пробелы + кириллица; рабочие данные пользователя и установленная VANTA 1.1.2 не затрагивались)
 - **Итоговый статус:** **READY FOR RELEASE APPROVAL (1.2.0 Final MCP Hardening завершён)** — устранены все оставшиеся ограничения Release Gate: совместимость с legacy ID (`vod_2953980180_full`), активная отмена скачивания/анализа/одиночного FFmpeg-рендера, автоочистка осиротевших временных файлов, раздельные права Codex и Antigravity с криптографической идентификацией по DPAPI-токенам, усиленная Windows TOCTOU-защита (`CreateFileW` + `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_SHARE_READ` + `GetFinalPathNameByHandleW`), реальная загрузка и анализ Twitch VOD `2951147216` через MCP с переподключением и обработкой сетевых ошибок, совместимость PyAV 19.1.0 + Python 3.14, изолированное `.venv` с `mcp==2.3.0` в установщике без изменения глобального Python (`mcp==1.30.0`), версия `1.2.0` в метаданных Windows/UI/установщике, скрипты переключения MCP-конфигов и проверенный на копии данных механизм резервного копирования и отката `1.1.2 → 1.2.0`. Слияние веток и обновление рабочей установки ожидают утверждения пользователя.
 
 ---
@@ -83,7 +83,7 @@
 
 ## 4. Три реально созданных через MCP клипа (NVENC `h264_nvenc`, Visual QC 99/100, Sync 100/100)
 
-Каталог сохранённых клипов и кадров: `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips-qa\qa_clips\`
+Каталог сохранённых клипов и кадров: `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips-qa\qa_clips\`
 
 1. **Minecraft — смешной диалог / история:**
    - Файл: `qa_clips\01_minecraft_funny_dialogue.mp4` (`26.5 с`, `1080×1920`, `h264_nvenc`, `aac 48kHz`, `bt709`)
@@ -99,17 +99,17 @@
 
 ## 5. Скриншот настроек MCP и готовые конфигурации подключения
 
-- **Скриншот карточки «MCP и внешние агенты» в Obsidian UI:** `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips-qa\qa_clips\mcp_settings_obsidian.png`
+- **Скриншот карточки «MCP и внешние агенты» в Obsidian UI:** `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips-qa\qa_clips\mcp_settings_obsidian.png`
 - **Antigravity (`~/.gemini/config/mcp_config.json` — добавлен с сохранением всех остальных серверов):**
 ```json
 {
   "mcpServers": {
     "vanta_clips": {
-      "command": "C:\\Users\\Рахим\\.gemini\\antigravity\\scratch\\vanta-clips-qa\\.venv\\Scripts\\python.exe",
+      "command": "C:\\Users\\<USER>\\.gemini\\antigravity\\scratch\\vanta-clips-qa\\.venv\\Scripts\\python.exe",
       "args": [
         "-E",
-        "C:\\Users\\Рахим\\.gemini\\antigravity\\scratch\\vanta-clips-qa\\vanta_mcp.py",
-        "C:\\Users\\Рахим\\AppData\\Local\\Temp\\VANTA QA Кириллица"
+        "C:\\Users\\<USER>\\.gemini\\antigravity\\scratch\\vanta-clips-qa\\vanta_mcp.py",
+        "C:\\Users\\<USER>\\AppData\\Local\\Temp\\VANTA QA Кириллица"
       ]
     }
   }
@@ -118,8 +118,8 @@
 - **Codex (`~/.codex/config.toml` — добавлен с сохранением всех остальных серверов, проверен `codex mcp get vanta_clips`):**
 ```toml
 [mcp_servers.vanta_clips]
-command = 'C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips-qa\.venv\Scripts\python.exe'
-args = ['-E', 'C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips-qa\vanta_mcp.py', 'C:\Users\Рахим\AppData\Local\Temp\VANTA QA Кириллица']
+command = '<USER_HOME>\.gemini\antigravity\scratch\vanta-clips-qa\.venv\Scripts\python.exe'
+args = ['-E', '<USER_HOME>\.gemini\antigravity\scratch\vanta-clips-qa\vanta_mcp.py', '<USER_HOME>\AppData\Local\Temp\VANTA QA Кириллица']
 startup_timeout_sec = 75
 ```
 - **Инструкция для живой проверки Codex (по желанию пользователя в отдельной сессии):** запустите `codex` и выполните 1 запрос: `Вызови vanta_clips.get_app_status и vanta_clips.list_projects`.
@@ -128,7 +128,7 @@ startup_timeout_sec = 75
 
 ## 6. QA-сборки и контрольные суммы SHA-256
 
-Собраны в изолированной рабочей области `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips-qa\dist\`:
+Собраны в изолированной рабочей области `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips-qa\dist\`:
 
 | Артефакт | Размер | SHA-256 |
 |---|---|---|
