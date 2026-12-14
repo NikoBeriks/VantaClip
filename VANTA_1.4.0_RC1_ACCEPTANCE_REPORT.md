@@ -5,7 +5,7 @@
 - **Контрольная точка исходников Astra (неизменяемая):** тег `checkpoint/astra-1.4.0-dev` (`725992f`)
 - **Базовая версия для A/B-сравнения (A):** `ac73ec1` (VANTA Clips 1.3.0-rc.1)
 - **Оборудование:** Windows 11 x64 | NVIDIA GeForce GTX 1660 SUPER (6 GB VRAM, Driver 610.88) | 16 GB RAM | Python 3.14.4 | Node v22.22.2 | Rust `rustc 1.100.0` / `cargo 1.100.0` | FFmpeg `9.0.2-full_build` (`h264_nvenc` + `libx264`) | `mcp==2.3.0` (в изолированном `.venv`)
-- **Изоляция:** Установленная версия в `C:\Users\Рахим\AppData\Local\VANTA Clips` и активный рабочий процесс (`PID 17296`) не затрагивались и не прерывались. Все испытания выполнены на одноразовых изолированных копиях (`VANTA_DATA_DIR`).
+- **Изоляция:** Установленная версия в `<USER_HOME>\AppData\Local\VANTA Clips` и активный рабочий процесс (`PID 17296`) не затрагивались и не прерывались. Все испытания выполнены на одноразовых изолированных копиях (`VANTA_DATA_DIR`).
 - **Вердикт:** **READY FOR RC.1** (все критические проверки, реальный WebView2, Smart Streaming, Rust Hybrid Core, Whisper Medium CUDA, жизненный цикл проектов, миграция, MCP и сборка Setup/Portable пройдены; реальные облачные запросы Gemini намеренно не выполнялись до отдельного разрешения пользователя).
 
 ---
@@ -91,7 +91,7 @@
 
 ## 6. Качество 5 реальных демонстрационных клипов (Visual QC 2.1 + Subtitle Sync)
 
-Каталог: `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.4.0_rc1\`
+Каталог: `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.4.0_rc1\`
 
 | Клип | Формат | Стиль субтитров | Кодировщик / Seek | Размер | Visual QC 2.1 | Subtitle Sync | Проблемы |
 |---|---|---|---|---:|---:|---:|---|

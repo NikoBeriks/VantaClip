@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev/vanta-2.0-integration]
+  pull_request:
+    branches: [main, dev/vanta-2.0-integration]
+
+jobs:
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          npm ci || npm install
+          npm run build
+
+  python-syntax-and-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python syntax across codebase
+        run: python -m compileall -q vanta.py vanta_mcp.py vanta_backend tests
+
+      - name: Verify required repository docs
+        run: |
+          for f in README.md LICENSE CHANGELOG.md CONTRIBUTING.md requirements.txt; do
+            test -f "$f" || (echo "Missing required file: $f" && exit 1)
+          done

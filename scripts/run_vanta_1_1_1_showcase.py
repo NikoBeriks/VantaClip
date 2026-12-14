@@ -478,8 +478,8 @@ def main() -> None:
     v11_frame = EXPORTS_DIR / "vanta_1_1_showcase" / "inspection_frames" / "03_moment_f1.jpg"
     v111_mc = _extract_frame(CLIPS_DIR / "01_minecraft_story_37s_adaptive.mp4", 6.0, COMP_DIR / "_v111_mc.jpg", width=420)
     v111_cs2 = _extract_frame(CLIPS_DIR / "02_cs2_highlight_fullscreen.mp4", 8.0, COMP_DIR / "_v111_cs2.jpg", width=420)
-    comp_ref_mc = Path(r"C:\Users\Рахим\Desktop\VANTA References\short-01m9gd4bxnmnsrw5d34zc5x28y.mp4")
-    comp_ref_cs2 = Path(r"C:\Users\Рахим\Desktop\VANTA References\clip_2_fixed.mp4")
+    comp_ref_mc = Path(r"<USER_HOME>\Desktop\VANTA References\short-01m9gd4bxnmnsrw5d34zc5x28y.mp4")
+    comp_ref_cs2 = Path(r"<USER_HOME>\Desktop\VANTA References\clip_2_fixed.mp4")
     c_imgs: list[Path] = []
     c_lbls: list[str] = []
     if v11_frame.exists():

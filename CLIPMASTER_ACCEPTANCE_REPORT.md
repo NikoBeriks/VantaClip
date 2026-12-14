@@ -2,7 +2,7 @@
 
 - **Дата обновления:** 12 декабря 2026
 - **Ветка:** `dev/clipmaster-1.3.0`
-- **Базовый стабильный релиз:** `master` / `v1.2.0` (`610dbb6`) — установленная версия в `C:\Users\Рахим\AppData\Local\VANTA Clips` (`1.2.0.0`) **не изменялась**
+- **Базовый стабильный релиз:** `master` / `v1.2.0` (`610dbb6`) — установленная версия в `<USER_HOME>\AppData\Local\VANTA Clips` (`1.2.0.0`) **не изменялась**
 - **Окружение:** Windows 11 x64 | NVIDIA GeForce GTX 1660 SUPER (6 GB VRAM) | 16 GB RAM | Python 3.14.4 | FFmpeg (`h264_nvenc` + `libx264`) | `mcp==2.3.0`, `jsonschema>=4.18,<5`
 - **Статус RC.1:** **STABILIZED (ожидает ручного просмотра демо-клипов и решения пользователя об установке поверх 1.2.0)**
 
@@ -68,7 +68,7 @@
   - Автоматически создано локальное `.venv` (с `mcp==2.3.0`, `jsonschema`, `faster-whisper`, `mediapipe` и др.) и локальный каталог `vanta_data/` рядом с EXE (благодаря `portable.flag`). Сервер готов за `159.6с`.
   - `GET /api/health` → `{"ok": true, "app": "VANTA Clips", "version": "1.3.0-rc.1"}`.
   - `GET /_window/{ticket}` (штатный механизм авторизации десктопного браузера без MCP) успешно выдал HTML-интерфейс и сессионную cookie.
-  - Установленная версия `1.2.0` (`C:\Users\Рахим\AppData\Local\VANTA Clips`, PE `1.2.0.0`) не затронута.
+  - Установленная версия `1.2.0` (`<USER_HOME>\AppData\Local\VANTA Clips`, PE `1.2.0.0`) не затронута.
 - **Запуск ClipMaster из обычного UI без MCP (`mcp_enabled=False`):**
   - В интерфейсе `ImportQueue.tsx` (переключатель `✦ ClipMaster 1.3` + кнопка `Запустить ClipMaster`) и `AnalyzerMoments.tsx` (`runClipMasterOnProject`) вызывается `POST /api/native/clipmaster/auto`.
   - Проверка через обычную UI-сессию: `POST /api/native/clipmaster/read` → `HTTP 200`, затем `POST /api/native/clipmaster/auto` на тестовом локальном MP4 → задача `3a8a2c78e607` (`kind=clipmaster_auto`) прошла все стадии (`ingest` → `transcribe` → `local_discovery` → `ranking`) за `23.1с` (`api_calls=0`, `errors=[]`, `status=completed`, `stage=done`, `progress=1.0`, честный `no_candidates` на синтетическом тоне 440 Гц).
@@ -77,7 +77,7 @@
 
 ## 6. Проверка сохранности пользовательской библиотеки и совместимости настроек (на копии данных 1.2.0)
 
-Тест выполнен на WAL-безопасной копии `C:\Users\Рахим\AppData\Local\VANTA Clips\data` в изолированном временном каталоге; рабочие данные 1.2.0 не изменялись.
+Тест выполнен на WAL-безопасной копии `<USER_HOME>\AppData\Local\VANTA Clips\data` в изолированном временном каталоге; рабочие данные 1.2.0 не изменялись.
 
 - **SQLite целостность:** `PRAGMA integrity_check = ok` до и после запуска `1.3.0-rc.1` с `Gateway`.
 - **Библиотека:** сохранены все **7/7 проектов** (включая legacy `vod_2953980180_full`) и **8/8 клипов** (точное совпадение ID и названий).
@@ -97,19 +97,19 @@
 ## 8. Абсолютные пути к артефактам 1.3.0-rc.1
 
 - **Вертикальные демонстрационные MP4 (9:16, перерендерены):**
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip1_9x16.mp4`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip2_9x16.mp4`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip3_9x16.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip1_9x16.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip2_9x16.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip3_9x16.mp4`
 - **Дополнительные форматы 1.3.0-rc.1 (16:9, 1:1) и базовые 1.2.0 (A):**
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip1_16x9.mp4`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip1_1x1.mp4`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\A_120_clip1_9x16.mp4`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\A_120_clip2_9x16.mp4`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\A_120_clip3_9x16.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip1_16x9.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\B_130_clip1_1x1.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\A_120_clip1_9x16.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\A_120_clip2_9x16.mp4`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\demo_clips_1.3.0_rc1\A_120_clip3_9x16.mp4`
 - **Установщик Setup и Portable:**
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\VANTA-Clips-Setup.exe`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\VANTA-Clips-Portable-win64.zip`
-  - `C:\Users\Рахим\.gemini\antigravity\scratch\vanta-clips\dist\VANTA-Clips-Portable-win64\VANTA-Clips.exe`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\VANTA-Clips-Setup.exe`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\VANTA-Clips-Portable-win64.zip`
+  - `<USER_HOME>\.gemini\antigravity\scratch\vanta-clips\dist\VANTA-Clips-Portable-win64\VANTA-Clips.exe`
 
 ---
 
